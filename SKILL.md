@@ -38,21 +38,25 @@ end
 
 The user can then override any of these in their init.lua before calling the plugin's setup function and their choices will be preserved.
 
+`get_colors` returns nil if nothing has been set yet, and an empty table `{}` if set_colors was called with an empty table. Always compare against nil, not falsiness, when deciding whether to set defaults.
+
 
 STEP 2 — CREATE NODES
 
-Each node is a table created by `treeasy.node.new()`. Business data fields are set directly on the table. Displayed text is computed by `open_text` and `collapsed_text` functions based on the node's open state in the view — never mutated directly. Call `tree_m.update_node(node)` to notify views after changing data that affects the label.
+Each node is a table created by `treeasy.node.new()`. Business data fields are set directly on the table. Displayed text is computed by `open_text` and `collapsed_text` functions — never mutated directly. Call `tree_m.update_node(node)` to notify views after changing data that affects the label.
+
+`open_text` and `collapsed_text` receive `(node, view)`. The view is the second argument — use it to read per-view state (e.g. which buffer is current). Define these as shared module-level functions, not closures per node:
 
 ```lua
 local tree_m = treeasy.tree
 local node_m = treeasy.node
 
-local function open_text(n)
-  return { "<c:dir>" .. n.name .. "</c>  <a:toggle>[-]</a>" }
+local function open_text(node, view)
+  return { "<c:dir>" .. node.name .. "</c>  <a:toggle>[-]</a>" }
 end
 
-local function collapsed_text(n)
-  return { "<c:dir>" .. n.name .. "</c>  <a:toggle>[+]</a>" }
+local function collapsed_text(node, view)
+  return { "<c:dir>" .. node.name .. "</c>  <a:toggle>[+]</a>" }
 end
 
 local function on_open(node, view, ctx)
@@ -82,8 +86,6 @@ end
 
 Define `on_open`, `on_click` etc. as shared local functions, then assign them to `node.handler`. Never create a closure per node — one function shared by all nodes of the same type is the right pattern.
 
-`open_text` and `collapsed_text` are functions that receive the node and return a list of strings. The node carries its own data; the functions read it. If multiple node types share the same display logic, a single pair of functions is enough.
-
 
 STEP 3 — TREE STRUCTURE (MULTI-ROOT)
 
@@ -110,6 +112,23 @@ For a simple tree without a header, pass the root node directly:
 
 ```lua
 local t = tree_m.new({ class = "myclass", root = root })
+```
+
+Ghosts can be nested freely. Each ghost level collapses the indentation of its children to its own level. This is useful for multi-section layouts where each section has its own header and content:
+
+```lua
+-- ghost (tree root)
+--   plugin_header
+--   section_ghost   ← ghost, groups header + content at same indent level
+--     section_header
+--     content_ghost ← another ghost, content appears at section level
+--       file1
+--       file2
+
+local section_ghost = node_m.new(); section_ghost.ghost = true
+local content_ghost = node_m.new(); content_ghost.ghost = true
+content_ghost.children = { file1, file2 }
+section_ghost.children = { section_header, content_ghost }
 ```
 
 
@@ -144,6 +163,17 @@ tree_m.replace_node(old_node, new_node)
 
 Never mutate `node.children` directly without going through tree_m — views would not be notified.
 
+Exception: mutating `node.children` on a ghost root (e.g. appending a new section at runtime) is safe if followed immediately by `tree_m.update_node(ghost)`. This notifies views that the ghost's subtree has changed. Do not call `tree_m.insert_node` in addition — that would double-insert the node.
+
+```lua
+-- Append a node to a ghost's children at runtime:
+local idx  = #ghost.children + 1
+local node = node_m.new({ parent = ghost, index = idx })
+node.name  = "new section"
+ghost.children[idx] = node
+tree_m.update_node(ghost)  -- notify views — do NOT also call insert_node
+```
+
 
 TEXT AND TAGS
 
@@ -157,9 +187,9 @@ Text returned by `open_text`/`collapsed_text` may contain inline tags:
 Tags may be nested freely. In the `click` handler, `ctx.areas` contains all area names whose range contains the cursor position. This is the mechanism for implementing buttons inside labels.
 
 ```lua
-node.open_text = function(n)
+node.open_text = function(node, view)
   return {
-    "<c:dir>" .. n.name .. "</c>"
+    "<c:dir>" .. node.name .. "</c>"
     .. "  <a:collapse><c:btn>[-]</c></a>"
     .. "  <a:delete><c:warn>[x]</c></a>"
   }
@@ -181,11 +211,30 @@ end
 
 NAVIGATING TO A NODE
 
-For "reveal in tree" from an editor buffer, use `goto_node`. It opens all ancestors, schedules a render, and scrolls to the node in a post-render callback.
+`view:goto_node(node)` opens all ancestors of the node, schedules a render, and scrolls to the node in a post-render callback. It is safe to call on a node that is not yet visible — ancestors will be expanded first.
+
+Use `view:is_node_visible(node)` to check whether a node is currently rendered (all ancestors open) before deciding to scroll. This avoids unnecessary scrolling when the node is already on screen:
 
 ```lua
-view:goto_node(my_node)
+if not view:is_node_visible(target) then
+  view:goto_node(target)
+end
 ```
+
+Note: `goto_node` requires the node to already exist in the tree. For lazy trees, you must first trigger loading of all ancestor directories before calling it. Use `view:set_open(ancestor, true)` on each ancestor in order from root to parent — this fires the `open` handler synchronously (before re-render), which populates children. Once all ancestors are loaded, their children are in memory and `goto_node` can find the target.
+
+
+PROGRAMMATIC OPEN AND LAZY LOADING
+
+`view:set_open(node, true)` fires the node's `open` handler synchronously before scheduling a re-render. This is the correct way to trigger lazy loading programmatically:
+
+```lua
+-- Expand a directory and load its children without cursor interaction:
+view:set_open(dir_node, true)
+-- dir_node.children is now populated (if on_open populated it)
+```
+
+This is distinct from `view:send_event("open", node)`, which also fires the handler but goes through the full event dispatch path. Prefer `set_open` for programmatic use.
 
 
 RECURSIVE EXPAND / COLLAPSE

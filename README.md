@@ -13,6 +13,9 @@ A minimal tree-view engine for Neovim. Handles rendering, expand/collapse, keybo
 - Cursor line via extmarks (colors always visible on top)
 - Multiple views on the same tree with independent open state
 - Mouse support via `<LeftRelease>`
+- Debounced rendering with per-node parse cache
+- `goto_node` for programmatic scroll-to
+- `:TreeInspect` buffer command for debugging
 
 ## Installation
 
@@ -28,31 +31,50 @@ local treeasy = require("treeasy")
 local tree_m  = treeasy.tree
 local node_m  = treeasy.node
 
-treeasy.set_colors("myclass", {
-  dir  = "#7aa2f7",
-  leaf = "#9ece6a",
-})
-
-treeasy.set_keymap("myclass", {
-  toggle_collapse = { "<CR>", "<2-LeftMouse>" },
-  click           = { "<LeftRelease>" },
-})
-
-local root = node_m.new()
-root.label          = "src/"
-root.open_text      = function(n) return { "<c:dir>" .. n.label .. "</c> [-]" } end
-root.collapsed_text = function(n) return { "<c:dir>" .. n.label .. "</c> [+]" } end
-root.handler["open"] = function(node, view, ctx)
-  if node.children then return end
-  node.children = { ... }
+-- Always check before setting so user config is not overwritten.
+if not treeasy.get_keymap("myclass") then
+  treeasy.set_keymap("myclass", {
+    toggle_collapse = { "<CR>", "<2-LeftMouse>" },
+    click           = { "<LeftRelease>" },
+    open_rec        = { "e" },
+    collapse_rec    = { "c" },
+  })
 end
-root.handler["click"] = function(node, view, ctx)
+
+if not treeasy.get_colors("myclass") then
+  treeasy.set_colors("myclass", {
+    dir  = "#7aa2f7",
+    leaf = "#9ece6a",
+  })
+end
+
+local function open_text(n)
+  return { "<c:dir>" .. n.label .. "</c>  <a:toggle>[-]</a>" }
+end
+local function collapsed_text(n)
+  return { "<c:dir>" .. n.label .. "</c>  <a:toggle>[+]</a>" }
+end
+
+local function on_open(node, view, ctx)
+  if node.children ~= nil then return end
+  node.children = {}
+  -- populate node.children here (lazy loading)
+end
+
+local function on_click(node, view, ctx)
   for _, area in ipairs(ctx.areas) do
     if area == "toggle" then
       view:_handle_event("toggle_collapse", node, ctx)
     end
   end
 end
+
+local root = node_m.new()
+root.label          = "src/"
+root.open_text      = open_text
+root.collapsed_text = collapsed_text
+root.handler["open"]  = on_open
+root.handler["click"] = on_click
 
 local t = tree_m.new({ class = "myclass", root = root })
 
@@ -73,18 +95,38 @@ treeasy/
 
 ### Tree / node lifecycle
 
-A **tree** owns a root node and a list of views. When `tree.replace_node`, `tree.insert_node` or `tree.update_node` is called, all attached views are notified and re-render automatically.
+A **tree** owns a root node and a list of views. When `tree.replace_node`, `tree.insert_node` or `tree.update_node` is called, all attached views are notified and schedule a debounced re-render automatically.
 
 A **node** is a plain Lua table. The engine reads `text`, `children`, `parent`, `index`, `ghost`, `open_text`, `collapsed_text`, `handler` and `internal`. Everything else is userdata — add whatever fields you need.
+
+A node can be freely mutated before it is added to the tree. Once part of a live tree, all structural changes must go through `tree_m.*` so views are notified. The one exception is lazy loading inside an `open` handler — see below.
 
 Node validity:
 - Valid non-root: `node.parent ~= nil`
 - Valid root: `node.parent == nil` and `node.tree ~= nil`
 - Invalid (detached): `node.parent == nil` and `node.tree == nil`
 
+### Lazy loading
+
+Set `node.children = nil` initially. Populate in the `open` handler — it fires before re-render, so children will be picked up automatically. The `children == nil` guard is important: it ensures the node has not been opened by another view already.
+
+```lua
+node.handler["open"] = function(n, view, ctx)
+  if n.children ~= nil then return end
+  n.children = {}
+  for i, item in ipairs(fetch(n)) do
+    local child = node_m.new({ parent = n, index = i })
+    child.handler["open"] = on_open
+    n.children[i] = child
+  end
+end
+```
+
+This direct mutation of `node.children` is a narrow exception — outside of this lazy-loading pattern, always use `tree_m.insert_node` / `tree_m.replace_node`.
+
 ### Ghost nodes
 
-A node with `ghost = true` is never rendered. Its children appear at the same indentation depth as the ghost itself. Use this to build multi-root trees:
+A node with `ghost = true` is never rendered. Its children appear at the same depth without any connector symbol — useful for multi-root layouts (header + tree root as siblings):
 
 ```lua
 local ghost  = node_m.new(); ghost.ghost = true
@@ -99,16 +141,12 @@ local t = tree_m.new({ class = "myclass", root = ghost })
 ### Text resolution
 
 For each node, displayed text is resolved in order:
-1. `node.open_text(node)` / `node.collapsed_text(node)`
-2. `tree.open_text(node)` / `tree.collapsed_text(node)`
+1. `node.open_text(node, view)` / `node.collapsed_text(node, view)`
+2. `tree.open_text(node, view)` / `tree.collapsed_text(node, view)`
 3. `node.text`
 4. `{ "" }`
 
-The first function that returns a non-nil value wins. This lets you define a single set of text functions at the tree level and override per node as needed.
-
 ### Inline tags
-
-Tags are stripped from the text before display. Their byte ranges (within the stripped text) are used for extmarks and hit-testing.
 
 ```
 <c:colorname>text</c>    apply a named color
@@ -117,20 +155,21 @@ Tags are stripped from the text before display. Their byte ranges (within the st
 
 Tags may be nested. Inner `<c:>` tags get higher extmark priority. All `<a:>` tags matching the cursor position are collected in `ctx.areas`.
 
-### Event handlers
+### Rendering
+
+All renders are debounced — `view:schedule_render()` batches multiple modifications into a single render via `vim.schedule`. `view:_render()` is private and must never be called directly. Parse results are cached per node; `tree_m.update_node` invalidates the cache.
+
+`view:schedule_render(cb)` accepts an optional callback executed after the render, with the view as argument. Used internally by `goto_node`.
+
+### Navigating to a node
 
 ```lua
-node.handler["myevent"] = function(node, view, ctx)
-  -- ctx.label_pos.line_index  1-based line within node.text
-  -- ctx.label_pos.col_index   0+ = within label; -1 = on prefix; -2 = after label
-  -- ctx.view_pos.win/row/col/bufnr
-  -- ctx.areas                 { "areaname", ... }
-end
+view:goto_node(node)  -- opens all ancestors, then scrolls to the node
 ```
 
-Built-in events: `open`, `collapse`, `toggle_collapse`, `open_rec`, `collapse_rec`.
+### Debugging
 
-`open_rec` and `collapse_rec` are forwarded to `node.handler` like any custom event — the default handlers implement standard recursion via `view:send_event`, allowing cycle detection or early termination at the handler level.
+Run `:TreeInspect` in the view buffer to dump the full tree structure into a scratch split. Circular references (`parent`, `tree`) are shown as `<circular ref>`.
 
 ### Highlight groups
 

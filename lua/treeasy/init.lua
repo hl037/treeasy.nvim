@@ -158,40 +158,63 @@ function M.attach_tree(winid, t)
     callback = function() view:update_cursor_hl() end,
   })
 
-  -- :TreeInspect — dump the tree structure into a scratch buffer.
-  local function inspect_tree(t)
-    local lines   = {}
-    local visited = {}
+---Dump tree structure to a list of lines for debugging.
+---If {view} is provided, node entries include view-specific open state and
+---raw (pre-strip) open/collapsed text resolved the same way as the renderer.
+---@param t    table  tree
+---@param view table|nil
+---@return string[]
+function M.inspect_tree(t, view)
+  local lines   = {}
+  local visited = {}
 
-    local function dump(val, indent, key)
-      local prefix = string.rep("  ", indent) .. (key and tostring(key) .. " = " or "")
-      if type(val) == "table" then
-        if visited[val] then
-          lines[#lines + 1] = prefix .. "<circular ref>"
-          return
-        end
-        visited[val] = true
-        lines[#lines + 1] = prefix .. "{"
-        for k, v in pairs(val) do
-          if k ~= "internal" then
-            dump(v, indent + 1, k)
-          end
-        end
-        lines[#lines + 1] = string.rep("  ", indent) .. "}"
-        visited[val] = nil
-      elseif type(val) == "function" then
-        lines[#lines + 1] = prefix .. "<function>"
-      else
-        lines[#lines + 1] = prefix .. vim.inspect(val)
+  local function dump(val, indent, key)
+    local prefix = string.rep("  ", indent) .. (key and tostring(key) .. " = " or "")
+    if type(val) == "table" then
+      if val.buffer and val.window and val._line_map then
+        lines[#lines + 1] = prefix .. "<View buf=" .. tostring(val.buffer) .. " win=" .. tostring(val.window) .. ">"
+        return
       end
+      if visited[val] then
+        lines[#lines + 1] = prefix .. "<circular ref>"
+        return
+      end
+      visited[val] = true
+      -- For nodes, annotate with view-specific info when available.
+      local node_ann = ""
+      if view and val.internal ~= nil then
+        local is_open = view.open[val] == true
+        local s       = view._state and view._state[val]
+        node_ann = " [" .. (is_open and "open" or "closed") .. "]"
+        lines[#lines + 1] = prefix .. "{" .. node_ann
+        lines[#lines + 1] = string.rep("  ", indent + 1) .. "open_text      = " .. vim.inspect(view:raw_text(val, true))
+        lines[#lines + 1] = string.rep("  ", indent + 1) .. "collapsed_text = " .. vim.inspect(view:raw_text(val, false))
+        if s then
+          lines[#lines + 1] = string.rep("  ", indent + 1) .. "cache = { open=" .. (s.open_parsed and "parsed" or "nil") .. ", collapsed=" .. (s.collapsed_parsed and "parsed" or "nil") .. " }"
+        end
+      else
+        lines[#lines + 1] = prefix .. "{"
+      end
+      for k, v in pairs(val) do
+        if k ~= "internal" then
+          dump(v, indent + 1, k)
+        end
+      end
+      lines[#lines + 1] = string.rep("  ", indent) .. "}"
+      visited[val] = nil
+    elseif type(val) == "function" then
+      lines[#lines + 1] = prefix .. "<function>"
+    else
+      lines[#lines + 1] = prefix .. vim.inspect(val)
     end
-
-    dump(t, 0)
-    return lines
   end
 
+  dump(t, 0)
+  return lines
+end
+
   vim.api.nvim_buf_create_user_command(bufnr, "TreeInspect", function()
-    local lines  = inspect_tree(t)
+    local lines  = M.inspect_tree(t, view)
     local ibufnr = vim.api.nvim_create_buf(false, true)
     vim.bo[ibufnr].buftype    = "nofile"
     vim.bo[ibufnr].bufhidden  = "wipe"

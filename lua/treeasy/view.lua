@@ -191,14 +191,14 @@ end
 
 -- ─── Text resolution ─────────────────────────────────────────────────────────
 
-local function resolve_text(node, t, is_open)
+function View:resolve_text(node, is_open)
   local key = is_open and "open_text" or "collapsed_text"
   if type(node[key]) == "function" then
-    local r = node[key](node)
+    local r = node[key](node, self)
     if r ~= nil then return r end
   end
-  if type(t[key]) == "function" then
-    local r = t[key](node)
+  if type(self.t[key]) == "function" then
+    local r = self.t[key](node, self)
     if r ~= nil then return r end
   end
   if node.text and #node.text > 0 then return node.text end
@@ -214,7 +214,7 @@ function View:_get_parsed(node, is_open)
   end
   local key = is_open and "open_parsed" or "collapsed_parsed"
   if s[key] == nil then
-    local raw = resolve_text(node, self.tree, is_open)
+    local raw = self:resolve_text(node, is_open)
     s[key] = parse_text(raw)
   end
   return s[key]
@@ -323,6 +323,8 @@ function View:_render()
   end
 
   render_node(self.root, {}, true, 0)
+
+  lines[#lines + 1] = ""
 
   local saved = self:_save_view()
 
