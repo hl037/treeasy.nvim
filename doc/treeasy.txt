@@ -1,0 +1,329 @@
+*treeasy.txt*  Lightweight tree-view engine for Neovim
+
+==============================================================================
+CONTENTS                                                    *treeasy-contents*
+
+  1. Overview ............... |treeasy-overview|
+  2. Concepts ............... |treeasy-concepts|
+  3. Quick start ............ |treeasy-quickstart|
+  4. API reference .......... |treeasy-api|
+     4.1 treeasy (main) ..... |treeasy-api-main|
+     4.2 treeasy.tree ........ |treeasy-api-tree|
+     4.3 treeasy.node ........ |treeasy-api-node|
+     4.4 View ............... |treeasy-api-view|
+  5. Node fields ............ |treeasy-node-fields|
+  6. Tree fields ............ |treeasy-tree-fields|
+  7. Handler context ........ |treeasy-ctx|
+  8. Label tags ............. |treeasy-tags|
+  9. Highlight groups ....... |treeasy-highlights|
+  10. Events ................ |treeasy-events|
+
+==============================================================================
+1. OVERVIEW                                                  *treeasy-overview*
+
+treeasy is a minimal tree-view engine. It handles rendering, expand/collapse,
+keyboard and mouse events, and inline color/area tags. It does not provide
+any file-system or symbol backend — those are implemented by the caller.
+
+==============================================================================
+2. CONCEPTS                                                  *treeasy-concepts*
+
+Class ~
+  A string identifier (e.g. `"filesystem"`, `"symbols"`) shared by all trees
+  of the same kind. Keymaps, symbols and colors are registered per class.
+
+Tree ~
+  A table created with |treeasy.tree.new()|. It holds a root node and a list
+  of attached views.
+
+Node ~
+  The unit of display. Each node has a text (list of lines), optional
+  children, event handlers, and user-defined fields (userdata). See
+  |treeasy-node-fields|.
+
+Ghost node ~
+  A node with `ghost = true`. It is never rendered. Its children appear
+  directly at the same indentation depth, making it useful as an invisible
+  container for multi-root trees.
+
+View ~
+  Created by |treeasy.attach_tree()|. One view per window. Each view tracks
+  its own open/collapsed state independently of other views.
+
+==============================================================================
+3. QUICK START                                              *treeasy-quickstart*
+
+>lua
+  local treeasy = require("treeasy")
+  local tree_m  = treeasy.tree
+  local node_m  = treeasy.node
+
+  -- 1. Colors and keymaps (per class, before or after attach)
+  treeasy.set_colors("myclass", {
+    dir  = "#7aa2f7",
+    leaf = { fg = "#9ece6a", bold = true },
+  })
+
+  treeasy.set_keymap("myclass", {
+    toggle_collapse = { "<CR>", "<2-LeftMouse>" },
+    click           = { "<LeftRelease>" },
+  })
+
+  -- 2. Build the tree
+  local root = node_m.new({ text = { "root" } })
+  root.open_text      = function(n) return { "<c:dir>" .. n.label .. "</c> [-]" } end
+  root.collapsed_text = function(n) return { n.label .. " [+]" } end
+  root.handler["open"] = function(node, view, ctx)
+    -- populate node.children here
+  end
+
+  local t = tree_m.new({ class = "myclass", root = root })
+
+  -- 3. Attach to a window
+  vim.cmd("topleft 35vsplit")
+  local view = treeasy.attach_tree(vim.api.nvim_get_current_win(), t)
+  view:set_open(root, true)
+<
+
+==============================================================================
+4. API REFERENCE                                               *treeasy-api*
+
+------------------------------------------------------------------------------
+4.1 treeasy (main module)                                  *treeasy-api-main*
+
+treeasy.attach_tree({winid}, {tree})                    *treeasy.attach_tree()*
+  Attaches {tree} to {winid}. Creates a dedicated buffer, sets all window
+  options (no number, no wrap, no signcolumn, scrolloff=0, conceallevel=0,
+  cursorline=false) and installs keymaps. Returns a |treeasy-api-view|.
+
+  Parameters:
+    {winid}  Window id. 0 = current window.
+    {tree}   Tree table from |treeasy.tree.new()|.
+
+treeasy.set_keymap({class}, {mappings})                *treeasy.set_keymap()*
+  Register key bindings for {class}. Updates all live views of that class
+  immediately (old bindings removed, new ones installed). Bindings apply in
+  both normal and insert mode.
+
+  {mappings} is a table of `event_name = { "key1", "key2", ... }`.
+  For single-click mouse use `<LeftRelease>` rather than `<LeftMouse>`.
+
+treeasy.get_keymap({class})                            *treeasy.get_keymap()*
+  Returns the raw keymap table for {class}, or nil.
+
+treeasy.set_symbols({class}, {syms})                  *treeasy.set_symbols()*
+  Set tree-drawing symbols for {class}. Accepts a partial table; missing keys
+  fall back to defaults. All symbols are padded to the same byte length.
+  Updates live views immediately.
+
+  Default symbols: >
+    { mid = "├─ ", last = "└─ ", vert = "│  ", space = "   " }
+<
+treeasy.get_symbols({class})                          *treeasy.get_symbols()*
+  Returns the raw (unresolved) symbol table for {class}, or nil.
+
+treeasy.set_colors({class}, {color_map})              *treeasy.set_colors()*
+  Register named colors for {class}. Each entry is either a hex string
+  `"#rrggbb"` or a full |nvim_set_hl()| dict. A missing `bg` key defaults to
+  `"NONE"` so the cursor-line background remains visible.
+
+  Creates highlight groups named `treeasy_{class}_{name}`. Updates live
+  views immediately.
+
+treeasy.get_colors({class})                           *treeasy.get_colors()*
+  Returns the raw color map for {class}, or nil.
+
+------------------------------------------------------------------------------
+4.2 treeasy.tree                                          *treeasy-api-tree*
+
+tree.new({opts})                                            *treeasy.tree.new()*
+  Create a new tree.
+  {opts} fields:
+    `class`          string (required)
+    `root`           root node
+    `open_text`      optional fn(node)->lines  tree-level text fallback
+    `collapsed_text` optional fn(node)->lines  tree-level text fallback
+
+tree.replace_node({old}, {new_node})              *treeasy.tree.replace_node()*
+  Replace {old} with {new_node} (nil = delete). Invalidates {old}
+  (sets parent and tree to nil). Notifies all views.
+
+tree.insert_node({node})                          *treeasy.tree.insert_node()*
+  Insert {node} into its parent at {node}.index. {node}.parent and
+  {node}.index must be set before calling. Adjusts sibling indices.
+  Notifies all views.
+
+tree.update_node({node})                          *treeasy.tree.update_node()*
+  Notify all views that {node}'s text has changed (triggers re-render).
+  Call this after modifying node.text, open_text, or collapsed_text.
+
+tree.get_root({node})                               *treeasy.tree.get_root()*
+  Walk up parent chain to the root node.
+
+tree.is_open({node})                                 *treeasy.tree.is_open()*
+  Returns a list of `{ view, is_open, is_visible }` for every view attached
+  to the node's tree.
+
+------------------------------------------------------------------------------
+4.3 treeasy.node                                          *treeasy-api-node*
+
+node.new({opts})                                            *treeasy.node.new()*
+  Create a new node. {opts} fields (all optional):
+    `text`      list of strings
+    `handler`   event handler table
+    `children`  list of child nodes
+    `parent`    parent node
+    `index`     position in parent.children (1-based)
+
+  Default handlers for `open_rec` and `collapse_rec` are pre-installed.
+  All other userdata fields can be set freely on the returned table.
+
+------------------------------------------------------------------------------
+4.4 View                                                    *treeasy-api-view*
+
+Returned by |treeasy.attach_tree()|. Fields:
+  `buffer`   buffer number
+  `window`   window id
+  `tree`     attached tree
+  `root`     current view root node
+  `open`     table mapping node -> bool (open state)
+
+view:set_open({node}, {is_open})                        *treeasy-view-set_open*
+  Programmatically open or close {node}. Fires the appropriate handler
+  (before render for open, after for collapse). No-op on ghost nodes.
+
+view:set_root({node})                                  *treeasy-view-set_root*
+  Change the view root and re-render.
+
+view:dispatch({event} [, {winid}])                    *treeasy-view-dispatch*
+  Dispatch {event} at the current cursor position of the view's window.
+  Reads cursor via nvim_win_call so it works regardless of focus.
+
+view:send_event({event}, {opts})                    *treeasy-view-send_event*
+  Dispatch {event} to a specific node programmatically.
+  {opts} is either a bare node table or `{ node=, label_pos= }`.
+
+view:is_node_visible({node})                    *treeasy-view-is_node_visible*
+  Returns true if all ancestors up to the view root are open (or ghost).
+
+view:render()                                          *treeasy-view-render*
+  Force a full re-render of the buffer.
+
+==============================================================================
+5. NODE FIELDS                                           *treeasy-node-fields*
+
+Field           Type          Description ~
+text            string[]      Lines displayed (fallback if no *_text fn).
+handler         table         Map of event name -> fn(node, view, ctx).
+children        table|nil     List of child nodes, nil if leaf/lazy.
+parent          table|nil     Parent node. nil for root or invalidated node.
+tree            table|nil     Set only on the tree root node.
+index           integer       1-based position inside parent.children.
+open_text       fn|nil        fn(node)->string[]  text when node is open.
+collapsed_text  fn|nil        fn(node)->string[]  text when node is closed.
+ghost           boolean       If true, node is invisible; children rendered
+                              at same depth. Default false.
+internal        table         Reserved for the engine. Do not use.
+
+Text resolution order (first non-nil return wins):
+  1. node.open_text(node) / node.collapsed_text(node)
+  2. tree.open_text(node) / tree.collapsed_text(node)
+  3. node.text
+  4. { "" }
+
+==============================================================================
+6. TREE FIELDS                                           *treeasy-tree-fields*
+
+Field           Type      Description ~
+class           string    Class identifier.
+root            table     Root node.
+views           table[]   Attached views (managed by the engine).
+open_text       fn|nil    Tree-level open text fallback.
+collapsed_text  fn|nil    Tree-level collapsed text fallback.
+
+==============================================================================
+7. HANDLER CONTEXT                                              *treeasy-ctx*
+
+All event handlers receive `(node, view, ctx)` where ctx is: >
+
+  {
+    label_pos = {
+      line_index,  -- 1-based line within node.text
+      col_index,   -- 0-based byte offset within label text
+                   -- -1 : cursor is on the tree prefix (├─ etc.)
+                   -- -2 : cursor is after the label (trailing space)
+    },
+    view_pos = {
+      win,    -- window id
+      row,    -- screen row (winline)
+      col,    -- screen column (wincol)
+      bufnr,  -- buffer number
+    },
+    areas = { "area_name", ... },  -- all <a:> tags matching cursor position
+  }
+<
+view_pos is nil when the node is not currently visible (send_event).
+
+==============================================================================
+8. LABEL TAGS                                                  *treeasy-tags*
+
+Node text lines may contain inline tags. Tags are stripped before display;
+their ranges are tracked for color extmarks and area hit-testing.
+
+Color tag: ~
+  `<c:name>text</c>`
+  Applies the highlight group registered under {name} for the current class.
+  Tags may be nested; inner tags get higher priority.
+
+Area tag: ~
+  `<a:name>text</a>`
+  Defines a clickable region named {name}. When the cursor is within the
+  region, {name} appears in ctx.areas. Tags may be nested; all matching
+  areas are returned.
+
+Example: >
+  "<c:dir>src/</c>  <a:toggle>[-]</a>  <a:expand><c:btn>[+]</c></a>"
+<
+==============================================================================
+9. HIGHLIGHT GROUPS                                       *treeasy-highlights*
+
+TreeasyCursorLine ~
+  Cursor line highlight. Links to |CursorLine| by default. Override to
+  customise. Native cursorline is disabled; this group is applied via
+  extmark so color extmarks (priority 200+) always appear on top.
+
+treeasy_{class}_{name} ~
+  Created by |treeasy.set_colors()| for each named color.
+
+treeasy_{class}_sym_mid ~
+treeasy_{class}_sym_last ~
+treeasy_{class}_sym_vert ~
+treeasy_{class}_sym_space ~
+  Created by |treeasy.attach_tree()| for each symbol type. Empty by default.
+  Override to color the tree prefix characters: >
+    vim.api.nvim_set_hl(0, "treeasy_myclass_sym_vert", { fg = "#3d4455" })
+<
+==============================================================================
+10. EVENTS                                                    *treeasy-events*
+
+Built-in events (handled by the engine): ~
+
+  open              Open node. Handler fires BEFORE state change (so children
+                    can be populated lazily).
+  collapse          Collapse node. Handler fires AFTER state change.
+  toggle_collapse   Open if closed, collapse if open.
+  open_rec          Recursive open. Forwarded to node.handler["open_rec"].
+                    Default handler: open self then open_rec each child.
+  collapse_rec      Recursive collapse. Forwarded to node.handler["collapse_rec"].
+                    Default handler: collapse_rec each child then collapse self.
+
+Custom events: ~
+  Any other event name is forwarded directly to node.handler[event].
+  Example: "click", "select", "preview".
+
+col_index values in ctx.label_pos: ~
+  >= 0   position within label text
+  -1     cursor on tree prefix (├─ │ etc.)
+  -2     cursor after label (trailing space)
+
+vim:tw=78:ft=help:norl:

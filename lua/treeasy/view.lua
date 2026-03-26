@@ -1,0 +1,509 @@
+-- treeasy.view — rendering engine and event dispatcher
+local View = {}
+View.__index = View
+
+local NS        = vim.api.nvim_create_namespace("treeasy")
+local NS_CURSOR = vim.api.nvim_create_namespace("treeasy_cursor")
+
+-- ─── Default symbols ─────────────────────────────────────────────────────────
+
+View.DEFAULT_SYMBOLS = {
+  mid   = "├─ ",
+  last  = "└─ ",
+  vert  = "│  ",
+  space = "   ",
+}
+
+function View.pad_symbols(syms)
+  local max_len = 0
+  for _, v in pairs(syms) do
+    if #v > max_len then max_len = #v end
+  end
+  local out = {}
+  for k, v in pairs(syms) do
+    out[k] = v .. string.rep(" ", max_len - #v)
+  end
+  return out
+end
+
+function View.resolve_symbols(user_syms)
+  if not user_syms then return View.DEFAULT_SYMBOLS end
+  local merged = {}
+  for k, v in pairs(View.DEFAULT_SYMBOLS) do
+    merged[k] = user_syms[k] or v
+  end
+  return View.pad_symbols(merged)
+end
+
+-- ─── Constructor ─────────────────────────────────────────────────────────────
+
+---@param bufnr        integer
+---@param winid        integer
+---@param tree         table
+---@param root_node    table
+---@param symbols      table|nil
+---@param sym_groups   table|nil
+---@param color_groups table|nil
+---@return table View
+function View.new(bufnr, winid, tree, root_node, symbols, sym_groups, color_groups)
+  return setmetatable({
+    buffer       = bufnr,
+    window       = winid,
+    tree         = tree,
+    root         = root_node,
+    open         = {},
+    _line_map    = {},
+    _area_map    = {},
+    _state       = {},   -- node -> { open_parsed, collapsed_parsed }
+    dirty        = false,
+    symbols      = symbols      or View.DEFAULT_SYMBOLS,
+    sym_groups   = sym_groups   or {},
+    color_groups = color_groups or {},
+  }, View)
+end
+
+-- ─── Dirty / schedule ────────────────────────────────────────────────────────
+
+-- Schedule a render if one is not already pending.
+-- Interactive paths (user events) call render() directly.
+-- Tree-operation callbacks call _schedule_render() for debouncing.
+function View:_schedule_render()
+  if self.dirty then return end
+  self.dirty = true
+  vim.schedule(function()
+    self:render()
+  end)
+end
+
+-- ─── Parse cache ─────────────────────────────────────────────────────────────
+
+-- Invalidate the parse cache for a single node (both states).
+-- Called by on_update_node. Does not recurse — structure is unchanged.
+function View:_invalidate_node(node)
+  local s = self._state[node]
+  if s then
+    s.open_parsed      = nil
+    s.collapsed_parsed = nil
+  end
+end
+
+-- Recursively remove a node and its subtree from _state and open.
+-- Called by on_replace_node for the removed subtree.
+local function purge_node(state, open, node)
+  state[node] = nil
+  open[node]  = nil
+  if node.children then
+    for _, child in ipairs(node.children) do
+      purge_node(state, open, child)
+    end
+  end
+end
+
+-- ─── Cursor highlight ────────────────────────────────────────────────────────
+
+function View:update_cursor_hl()
+  vim.api.nvim_buf_clear_namespace(self.buffer, NS_CURSOR, 0, -1)
+  if not vim.api.nvim_win_is_valid(self.window) then return end
+  local line_0 = vim.api.nvim_win_get_cursor(self.window)[1] - 1
+  vim.api.nvim_buf_set_extmark(self.buffer, NS_CURSOR, line_0, 0, {
+    end_row  = line_0 + 1,
+    end_col  = 0,
+    hl_group = "TreeasyCursorLine",
+    hl_eol   = true,
+    hl_mode  = "combine",
+    priority = 90,
+  })
+end
+
+-- ─── Window helpers ──────────────────────────────────────────────────────────
+
+function View:_save_view()
+  if not vim.api.nvim_win_is_valid(self.window) then return nil end
+  return vim.api.nvim_win_call(self.window, vim.fn.winsaveview)
+end
+
+function View:_restore_view(saved)
+  if not saved or not vim.api.nvim_win_is_valid(self.window) then return end
+  vim.api.nvim_win_call(self.window, function() vim.fn.winrestview(saved) end)
+end
+
+-- ─── Tag parsing ─────────────────────────────────────────────────────────────
+
+-- Returns { text, colors={{cs,ce,name,depth},...}, areas={{cs,ce,name,depth},...} }
+-- Positions are 0-based byte offsets within the clean string.
+local function parse_line(txt)
+  local parts  = {}
+  local colors = {}
+  local areas  = {}
+  local clen   = 0
+  local cursor = 1
+  local stack  = {}
+
+  while cursor <= #txt do
+    local open_s, open_e, ok, on = txt:find("<([ca]):([^>]+)>", cursor)
+    local clos_s, clos_e, ck     = txt:find("</([ca])>",        cursor)
+
+    local do_open = open_s and (not clos_s or open_s < clos_s)
+
+    if do_open then
+      local before = txt:sub(cursor, open_s - 1)
+      if #before > 0 then parts[#parts + 1] = before; clen = clen + #before end
+      stack[#stack + 1] = { kind = ok, name = on, start_col = clen, depth = #stack + 1 }
+      cursor = open_e + 1
+
+    elseif clos_s then
+      local before = txt:sub(cursor, clos_s - 1)
+      if #before > 0 then parts[#parts + 1] = before; clen = clen + #before end
+      for i = #stack, 1, -1 do
+        if stack[i].kind == ck then
+          local entry = table.remove(stack, i)
+          if ck == "c" then
+            colors[#colors + 1] = { entry.start_col, clen, entry.name, entry.depth }
+          else
+            areas[#areas + 1]   = { entry.start_col, clen, entry.name, entry.depth }
+          end
+          break
+        end
+      end
+      cursor = clos_e + 1
+
+    else
+      parts[#parts + 1] = txt:sub(cursor)
+      break
+    end
+  end
+
+  return { text = table.concat(parts), colors = colors, areas = areas }
+end
+
+-- Parse all lines of a raw text list. Returns a list of parse_line results.
+local function parse_text(raw_lines)
+  local parsed = {}
+  for i, raw in ipairs(raw_lines) do
+    parsed[i] = parse_line(raw)
+  end
+  return parsed
+end
+
+-- ─── Text resolution ─────────────────────────────────────────────────────────
+
+local function resolve_text(node, t, is_open)
+  local key = is_open and "open_text" or "collapsed_text"
+  if type(node[key]) == "function" then
+    local r = node[key](node)
+    if r ~= nil then return r end
+  end
+  if type(t[key]) == "function" then
+    local r = t[key](node)
+    if r ~= nil then return r end
+  end
+  if node.text and #node.text > 0 then return node.text end
+  return { "" }
+end
+
+-- Return cached parsed lines for node, parsing and caching if needed.
+function View:_get_parsed(node, is_open)
+  local s = self._state[node]
+  if not s then
+    s = {}
+    self._state[node] = s
+  end
+  local key = is_open and "open_parsed" or "collapsed_parsed"
+  if s[key] == nil then
+    local raw = resolve_text(node, self.tree, is_open)
+    s[key] = parse_text(raw)
+  end
+  return s[key]
+end
+
+-- ─── Prefix segment helpers ──────────────────────────────────────────────────
+
+local function segs_str(segs)
+  local parts = {}
+  for _, s in ipairs(segs) do parts[#parts + 1] = s.str end
+  return table.concat(parts)
+end
+
+local function segs_append(segs, type, str)
+  local out = {}
+  for _, s in ipairs(segs) do out[#out + 1] = s end
+  out[#out + 1] = { type = type, str = str }
+  return out
+end
+
+local function emit_sym_extmarks(extmarks, line_0, segs, sym_groups)
+  local col = 0
+  for _, s in ipairs(segs) do
+    local hl = sym_groups[s.type]
+    if hl then
+      extmarks[#extmarks + 1] = { line_0, col, col + #s.str, hl, 0 }
+    end
+    col = col + #s.str
+  end
+end
+
+-- ─── Rendering ───────────────────────────────────────────────────────────────
+
+function View:render()
+  -- Always clear dirty first so any modification during render is re-scheduled.
+  self.dirty = false
+
+  local lines    = {}
+  local line_map = {}
+  local area_map = {}
+  local extmarks = {}
+  local t        = self.tree
+  local sym      = self.symbols
+
+  local function render_node(node, parent_segs, is_last, depth)
+    if node.ghost then
+      if node.children and #node.children > 0 then
+        local n = #node.children
+        for i, child in ipairs(node.children) do
+          render_node(child, parent_segs, i == n, depth)
+        end
+      end
+      return
+    end
+
+    local conn_seg, add_seg
+    if depth > 0 then
+      if is_last then
+        conn_seg = { type = "last",  str = sym.last }
+        add_seg  = { type = "space", str = sym.space }
+      else
+        conn_seg = { type = "mid",  str = sym.mid }
+        add_seg  = { type = "vert", str = sym.vert }
+      end
+    end
+
+    local first_segs = conn_seg and segs_append(parent_segs, conn_seg.type, conn_seg.str) or parent_segs
+    local cont_segs  = add_seg  and segs_append(parent_segs, add_seg.type,  add_seg.str)  or parent_segs
+
+    local off_first  = #segs_str(first_segs)
+    local off_cont   = #segs_str(cont_segs)
+    local is_open    = self.open[node] == true
+
+    -- Use cache: only re-parse when the relevant cache slot is nil.
+    local parsed_lines = self:_get_parsed(node, is_open)
+
+    for i, parsed in ipairs(parsed_lines) do
+      local segs    = (i == 1) and first_segs or cont_segs
+      local off     = (i == 1) and off_first  or off_cont
+      local line_0  = #lines
+      local line_nr = line_0 + 1
+
+      emit_sym_extmarks(extmarks, line_0, segs, self.sym_groups)
+
+      for _, c in ipairs(parsed.colors) do
+        local hl = self.color_groups[c[3]]
+        if hl then
+          extmarks[#extmarks + 1] = { line_0, off + c[1], off + c[2], hl, c[4] }
+        end
+      end
+
+      if #parsed.areas > 0 then
+        area_map[line_nr] = parsed.areas
+      end
+
+      lines[#lines + 1]       = segs_str(segs) .. parsed.text .. " "
+      line_map[#line_map + 1] = { node = node, local_line = i, col_offset = off }
+    end
+
+    if is_open and node.children and #node.children > 0 then
+      local n = #node.children
+      for i, child in ipairs(node.children) do
+        render_node(child, cont_segs, i == n, depth + 1)
+      end
+    end
+  end
+
+  render_node(self.root, {}, true, 0)
+
+  local saved = self:_save_view()
+
+  vim.bo[self.buffer].modifiable = true
+  vim.api.nvim_buf_set_lines(self.buffer, 0, -1, false, lines)
+  vim.bo[self.buffer].modifiable = false
+
+  vim.api.nvim_buf_clear_namespace(self.buffer, NS, 0, -1)
+  for _, em in ipairs(extmarks) do
+    vim.api.nvim_buf_set_extmark(self.buffer, NS, em[1], em[2], {
+      end_col  = em[3],
+      hl_group = em[4],
+      hl_mode  = "combine",
+      priority = 200 + em[5],
+    })
+  end
+
+  self._line_map = line_map
+  self._area_map = area_map
+  self:_restore_view(saved)
+  self:update_cursor_hl()
+end
+
+-- ─── Visibility ──────────────────────────────────────────────────────────────
+
+function View:is_node_visible(node)
+  if node == self.root then return true end
+  if node.parent == nil then return false end
+  if not (node.parent.ghost or self.open[node.parent]) then return false end
+  return self:is_node_visible(node.parent)
+end
+
+-- ─── set_open / set_root ─────────────────────────────────────────────────────
+
+---@param node    table
+---@param is_open boolean
+function View:set_open(node, is_open)
+  if node.ghost then return end
+  local was_open = self.open[node] == true
+  if is_open == was_open then return end
+
+  local ctx = { label_pos = { line_index = 1, col_index = 0 }, view_pos = nil, areas = {} }
+  if is_open then
+    if node.handler and node.handler["open"] then
+      node.handler["open"](node, self, ctx)
+    end
+    self.open[node] = true
+  else
+    self.open[node] = false
+    if node.handler and node.handler["collapse"] then
+      node.handler["collapse"](node, self, ctx)
+    end
+  end
+  self:_schedule_render()
+end
+
+---@param node table
+function View:set_root(node)
+  self.root = node
+  self:_schedule_render()
+end
+
+-- ─── Core event handler ──────────────────────────────────────────────────────
+
+function View:_handle_event(event, node, ctx)
+  if event == "open" then
+    if not node.ghost and not self.open[node] then
+      if node.handler and node.handler["open"] then
+        node.handler["open"](node, self, ctx)
+      end
+      self.open[node] = true
+      self:_schedule_render()
+    end
+
+  elseif event == "collapse" then
+    if not node.ghost and self.open[node] then
+      self.open[node] = false
+      if node.handler and node.handler["collapse"] then
+        node.handler["collapse"](node, self, ctx)
+      end
+      self:_schedule_render()
+    end
+
+  elseif event == "toggle_collapse" then
+    if not node.ghost then
+      if self.open[node] then
+        self:_handle_event("collapse", node, ctx)
+      else
+        self:_handle_event("open", node, ctx)
+      end
+    end
+
+  else
+    if node.handler and node.handler[event] then
+      node.handler[event](node, self, ctx)
+    end
+  end
+end
+
+-- ─── dispatch / send_event ───────────────────────────────────────────────────
+
+---@param event        string
+---@param win_override integer|nil
+function View:dispatch(event, win_override)
+  local winid = win_override or self.window
+
+  local line_nr, col, row, wcol
+  vim.api.nvim_win_call(winid, function()
+    local cursor = vim.api.nvim_win_get_cursor(0)
+    line_nr = cursor[1]
+    col     = cursor[2]
+    row     = vim.fn.winline()
+    wcol    = vim.fn.wincol()
+  end)
+
+  local entry = self._line_map[line_nr]
+  if not entry then return end
+
+  local text_len = #vim.api.nvim_buf_get_lines(self.buffer, line_nr - 1, line_nr, false)[1] - 1
+  local raw_col  = col - entry.col_offset
+  local col_index
+  if col >= text_len then
+    col_index = -2
+  elseif raw_col < 0 then
+    col_index = -1
+  else
+    col_index = raw_col
+  end
+
+  local label_pos = { line_index = entry.local_line, col_index = col_index }
+  local view_pos  = { win = winid, row = row, col = wcol, bufnr = self.buffer }
+
+  local areas     = {}
+  local raw_areas = self._area_map[line_nr]
+  if raw_areas and col_index >= 0 then
+    for _, a in ipairs(raw_areas) do
+      if col_index >= a[1] and col_index < a[2] then
+        areas[#areas + 1] = a[3]
+      end
+    end
+  end
+
+  self:_handle_event(event, entry.node, { label_pos = label_pos, view_pos = view_pos, areas = areas })
+end
+
+---@param event string
+---@param opts  table  bare node or { node, label_pos? }
+function View:send_event(event, opts)
+  local node, label_pos
+  if opts.internal ~= nil then
+    node      = opts
+    label_pos = { line_index = 1, col_index = 0 }
+  else
+    node      = opts.node
+    label_pos = opts.label_pos or { line_index = 1, col_index = 0 }
+  end
+
+  local view_pos = nil
+  for i, e in ipairs(self._line_map) do
+    if e.node == node and e.local_line == 1 then
+      view_pos = { win = self.window, row = i, col = 1, bufnr = self.buffer }
+      break
+    end
+  end
+
+  self:_handle_event(event, node, { label_pos = label_pos, view_pos = view_pos, areas = {} })
+end
+
+-- ─── Tree-operation callbacks (debounced) ────────────────────────────────────
+
+-- New node has no state — first render will parse it.
+function View:on_insert_node(_node)
+  self:_schedule_render()
+end
+
+-- Invalidate parse cache for node (structure unchanged, text changed).
+function View:on_update_node(node)
+  self:_invalidate_node(node)
+  self:_schedule_render()
+end
+
+-- Purge removed subtree from state and open map. Schedule re-render.
+function View:on_replace_node(old, _new_node)
+  purge_node(self._state, self.open, old)
+  self:_schedule_render()
+end
+
+return View
