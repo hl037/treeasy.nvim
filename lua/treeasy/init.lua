@@ -78,7 +78,7 @@ function M.set_symbols(class, syms)
   if not views then return end
   for _, view in ipairs(views) do
     view.symbols = resolved
-    view:render()
+    view:schedule_render()
   end
 end
 
@@ -104,7 +104,7 @@ function M.set_colors(class, color_map)
   if not views then return end
   for _, view in ipairs(views) do
     view.color_groups = groups
-    view:render()
+    view:schedule_render()
   end
 end
 
@@ -158,8 +158,53 @@ function M.attach_tree(winid, t)
     callback = function() view:update_cursor_hl() end,
   })
 
+  -- :TreeInspect — dump the tree structure into a scratch buffer.
+  local function inspect_tree(t)
+    local lines   = {}
+    local visited = {}
+
+    local function dump(val, indent, key)
+      local prefix = string.rep("  ", indent) .. (key and tostring(key) .. " = " or "")
+      if type(val) == "table" then
+        if visited[val] then
+          lines[#lines + 1] = prefix .. "<circular ref>"
+          return
+        end
+        visited[val] = true
+        lines[#lines + 1] = prefix .. "{"
+        for k, v in pairs(val) do
+          if k ~= "internal" then
+            dump(v, indent + 1, k)
+          end
+        end
+        lines[#lines + 1] = string.rep("  ", indent) .. "}"
+        visited[val] = nil
+      elseif type(val) == "function" then
+        lines[#lines + 1] = prefix .. "<function>"
+      else
+        lines[#lines + 1] = prefix .. vim.inspect(val)
+      end
+    end
+
+    dump(t, 0)
+    return lines
+  end
+
+  vim.api.nvim_buf_create_user_command(bufnr, "TreeInspect", function()
+    local lines  = inspect_tree(t)
+    local ibufnr = vim.api.nvim_create_buf(false, true)
+    vim.bo[ibufnr].buftype    = "nofile"
+    vim.bo[ibufnr].bufhidden  = "wipe"
+    vim.bo[ibufnr].modifiable = true
+    vim.api.nvim_buf_set_lines(ibufnr, 0, -1, false, lines)
+    vim.bo[ibufnr].modifiable = false
+    vim.bo[ibufnr].filetype   = "lua"
+    vim.cmd("botright 20split")
+    vim.api.nvim_win_set_buf(vim.api.nvim_get_current_win(), ibufnr)
+  end, { desc = "Inspect treeasy tree structure" })
+
   bind_km(view, _keymaps[class])
-  view:render()
+  view:schedule_render()
   return view
 end
 

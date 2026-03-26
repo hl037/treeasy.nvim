@@ -55,6 +55,7 @@ function View.new(bufnr, winid, tree, root_node, symbols, sym_groups, color_grou
     _line_map    = {},
     _area_map    = {},
     _state       = {},   -- node -> { open_parsed, collapsed_parsed }
+    _render_cbs  = {},   -- callbacks drained at end of each _render
     dirty        = false,
     symbols      = symbols      or View.DEFAULT_SYMBOLS,
     sym_groups   = sym_groups   or {},
@@ -67,11 +68,14 @@ end
 -- Schedule a render if one is not already pending.
 -- Interactive paths (user events) call render() directly.
 -- Tree-operation callbacks call _schedule_render() for debouncing.
-function View:_schedule_render()
+function View:schedule_render(cb)
+  if cb then
+    self._render_cbs[#self._render_cbs + 1] = cb
+  end
   if self.dirty then return end
   self.dirty = true
   vim.schedule(function()
-    self:render()
+    self:_render()
   end)
 end
 
@@ -244,7 +248,7 @@ end
 
 -- ─── Rendering ───────────────────────────────────────────────────────────────
 
-function View:render()
+function View:_render()
   -- Always clear dirty first so any modification during render is re-scheduled.
   self.dirty = false
 
@@ -340,6 +344,11 @@ function View:render()
   self._area_map = area_map
   self:_restore_view(saved)
   self:update_cursor_hl()
+
+  -- Drain post-render callbacks.
+  local cbs = self._render_cbs
+  self._render_cbs = {}
+  for _, cb in ipairs(cbs) do cb(self) end
 end
 
 -- ─── Visibility ──────────────────────────────────────────────────────────────
@@ -372,13 +381,13 @@ function View:set_open(node, is_open)
       node.handler["collapse"](node, self, ctx)
     end
   end
-  self:_schedule_render()
+  self:schedule_render()
 end
 
 ---@param node table
 function View:set_root(node)
   self.root = node
-  self:_schedule_render()
+  self:schedule_render()
 end
 
 -- ─── Core event handler ──────────────────────────────────────────────────────
@@ -390,7 +399,7 @@ function View:_handle_event(event, node, ctx)
         node.handler["open"](node, self, ctx)
       end
       self.open[node] = true
-      self:_schedule_render()
+      self:schedule_render()
     end
 
   elseif event == "collapse" then
@@ -399,7 +408,7 @@ function View:_handle_event(event, node, ctx)
       if node.handler and node.handler["collapse"] then
         node.handler["collapse"](node, self, ctx)
       end
-      self:_schedule_render()
+      self:schedule_render()
     end
 
   elseif event == "toggle_collapse" then
@@ -487,23 +496,56 @@ function View:send_event(event, opts)
   self:_handle_event(event, node, { label_pos = label_pos, view_pos = view_pos, areas = {} })
 end
 
+-- ─── goto_node ───────────────────────────────────────────────────────────────
+
+---Open all ancestors of node, render immediately, then scroll to it.
+---Render is forced (not debounced) so _line_map is current before scrolling.
+---@param node table
+function View:goto_node(node)
+  local ctx = { label_pos = { line_index = 1, col_index = 0 }, view_pos = nil, areas = {} }
+
+  local cur = node.parent
+  while cur ~= nil do
+    if not cur.ghost and not self.open[cur] then
+      if cur.handler and cur.handler["open"] then
+        cur.handler["open"](cur, self, ctx)
+      end
+      self.open[cur] = true
+    end
+    if cur == self.root then break end
+    cur = cur.parent
+  end
+
+  self:schedule_render(function(view)
+    for i, e in ipairs(view._line_map) do
+      if e.node == node and e.local_line == 1 then
+        if vim.api.nvim_win_is_valid(view.window) then
+          vim.api.nvim_win_set_cursor(view.window, { i, 0 })
+          vim.api.nvim_win_call(view.window, function() vim.cmd("normal! zz") end)
+        end
+        break
+      end
+    end
+  end)
+end
+
 -- ─── Tree-operation callbacks (debounced) ────────────────────────────────────
 
 -- New node has no state — first render will parse it.
 function View:on_insert_node(_node)
-  self:_schedule_render()
+  self:schedule_render()
 end
 
 -- Invalidate parse cache for node (structure unchanged, text changed).
 function View:on_update_node(node)
   self:_invalidate_node(node)
-  self:_schedule_render()
+  self:schedule_render()
 end
 
 -- Purge removed subtree from state and open map. Schedule re-render.
 function View:on_replace_node(old, _new_node)
   purge_node(self._state, self.open, old)
-  self:_schedule_render()
+  self:schedule_render()
 end
 
 return View
