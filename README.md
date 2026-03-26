@@ -19,9 +19,19 @@ A minimal tree-view engine for Neovim. Handles rendering, expand/collapse, keybo
 
 ## Installation
 
-With lazy.nvim:
+Using [lazy.nvim](https://github.com/folke/lazy.nvim):
 ```lua
-{ dir = "/path/to/treeasy.nvim" }
+{ "hl037/treeasy.nvim" }
+```
+
+Using [packer.nvim](https://github.com/wbthomason/packer.nvim):
+```lua
+use "hl037/treeasy.nvim"
+```
+
+Using [vim-plug](https://github.com/junegunn/vim-plug):
+```vim
+Plug 'hl037/treeasy.nvim'
 ```
 
 ## Quick start
