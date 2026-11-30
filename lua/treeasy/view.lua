@@ -197,8 +197,8 @@ function View:resolve_text(node, is_open)
     local r = node[key](node, self)
     if r ~= nil then return r end
   end
-  if type(self.t[key]) == "function" then
-    local r = self.t[key](node, self)
+  if type(self.tree[key]) == "function" then
+    local r = self.tree[key](node, self)
     if r ~= nil then return r end
   end
   if node.text and #node.text > 0 then return node.text end
