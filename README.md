@@ -15,6 +15,7 @@ A minimal tree-view engine for Neovim. Handles rendering, expand/collapse, keybo
 - Mouse support via `<LeftRelease>`
 - Debounced rendering with per-node parse cache
 - `goto_node` for programmatic scroll-to
+- Serializable snapshot / restore of the view state (open nodes, view root, cursor), e.g. for `:mksession`
 - `:TreeInspect` buffer command for debugging
 
 ## Installation
@@ -98,14 +99,14 @@ view:set_open(root, true)
 ```
 treeasy/
 ├── init.lua    public API: attach_tree, set_keymap, set_colors, set_symbols
-├── tree.lua    tree manipulation: replace_node, insert_node, update_node
+├── tree.lua    tree manipulation: replace_node, insert_node, set_children, update_node
 ├── node.lua    node constructor, default open_rec/collapse_rec handlers
 └── view.lua    rendering engine, tag parser, event dispatch
 ```
 
 ### Tree / node lifecycle
 
-A **tree** owns a root node and a list of views. When `tree.replace_node`, `tree.insert_node` or `tree.update_node` is called, all attached views are notified and schedule a debounced re-render automatically.
+A **tree** owns a root node and a list of views. When `tree.replace_node`, `tree.insert_node`, `tree.set_children` or `tree.update_node` is called, all attached views are notified and schedule a debounced re-render automatically. A view is detached from its tree when its buffer is wiped out.
 
 A **node** is a plain Lua table. The engine reads `text`, `children`, `parent`, `index`, `ghost`, `open_text`, `collapsed_text`, `handler` and `internal`. Everything else is userdata — add whatever fields you need.
 
@@ -132,7 +133,9 @@ node.handler["open"] = function(n, view, ctx)
 end
 ```
 
-This direct mutation of `node.children` is a narrow exception — outside of this lazy-loading pattern, always use `tree_m.insert_node` / `tree_m.replace_node`.
+This direct mutation of `node.children` is a narrow exception — outside of this lazy-loading pattern, always use `tree_m.insert_node` / `tree_m.replace_node` / `tree_m.set_children`.
+
+To reload the children of an already loaded node, build the new list (reusing the existing child tables that are still present) and call `tree_m.set_children(node, children)`: reused children keep their open state, removed ones are purged from the views.
 
 ### Ghost nodes
 
@@ -176,6 +179,18 @@ All renders are debounced — `view:schedule_render()` batches multiple modifica
 ```lua
 view:goto_node(node)  -- opens all ancestors, then scrolls to the node
 ```
+
+### Saving and restoring the view state
+
+```lua
+local snap = view:snapshot({ key = function(node) return node.id end })
+-- snap is a plain table: vim.json.encode(snap) can be stored in a session
+view:restore(snap, { key = function(node) return node.id end })
+```
+
+Nodes are matched by the chain of keys from the tree root (default key: `node.key`, otherwise the sibling index). `restore` opens nodes top-down through their `open` handlers, so lazily loaded children are restored too.
+
+`view:set_root(node)` keeps the state of every node still in the tree; the state of nodes removed from the tree is dropped (`view:prune_state()` does the same on demand).
 
 ### Debugging
 

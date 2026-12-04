@@ -3,7 +3,9 @@ local M = {}
 
 local function notify_views(t, method, ...)
   if not t then return end
-  for _, view in ipairs(t.views) do
+  -- Iterates over a copy: a view may detach itself during the callback.
+  local views = { unpack(t.views) }
+  for _, view in ipairs(views) do
     view[method](view, ...)
   end
 end
@@ -92,6 +94,35 @@ function M.insert_node(node)
   end
 
   notify_views(get_tree(node), "on_insert_node", node)
+end
+
+---Replace the whole children list of node.
+---Nodes present in both lists keep their view state (open flag, parse cache).
+---Nodes absent from the new list are detached and their subtree is purged
+---from every view.
+---@param node     table
+---@param children table[]
+function M.set_children(node, children)
+  local old  = node.children
+  local keep = {}
+  for i, child in ipairs(children) do
+    child.parent = node
+    child.index  = i
+    keep[child]  = true
+  end
+  node.children = children
+
+  local removed = {}
+  if old then
+    for _, child in ipairs(old) do
+      if not keep[child] then
+        child.parent = nil
+        removed[#removed + 1] = child
+      end
+    end
+  end
+
+  notify_views(get_tree(node), "on_set_children", node, removed)
 end
 
 ---Notify views that node.text (or open/collapsed_text) has changed.

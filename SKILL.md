@@ -159,11 +159,15 @@ tree_m.insert_node(child)
 
 -- Replace a node (pass nil to delete)
 tree_m.replace_node(old_node, new_node)
+
+-- Replace the whole children list (reused child tables keep their open state,
+-- removed ones are purged from the views)
+tree_m.set_children(parent_node, { child_a, child_b })
 ```
 
 Never mutate `node.children` directly without going through tree_m — views would not be notified.
 
-Exception: mutating `node.children` on a ghost root (e.g. appending a new section at runtime) is safe if followed immediately by `tree_m.update_node(ghost)`. This notifies views that the ghost's subtree has changed. Do not call `tree_m.insert_node` in addition — that would double-insert the node.
+Exception: mutating `node.children` on a ghost root (e.g. appending a new section at runtime) is safe if followed immediately by `tree_m.update_node(ghost)`. This notifies views that the ghost's subtree has changed. Do not call `tree_m.insert_node` in addition — that would double-insert the node. Nodes removed this way keep their view state until `view:prune_state()` is called; `tree_m.set_children` purges them immediately.
 
 ```lua
 -- Append a node to a ghost's children at runtime:
@@ -222,6 +226,16 @@ end
 ```
 
 Note: `goto_node` requires the node to already exist in the tree. For lazy trees, you must first trigger loading of all ancestor directories before calling it. Use `view:set_open(ancestor, true)` on each ancestor in order from root to parent — this fires the `open` handler synchronously (before re-render), which populates children. Once all ancestors are loaded, their children are in memory and `goto_node` can find the target.
+
+SAVING AND RESTORING THE VIEW STATE
+
+`view:snapshot({ key = fn })` returns a plain, serializable table with the open nodes, the view root and the cursor. `view:restore(snap, { key = fn })` applies it, opening nodes top-down through their `open` handlers. Nodes are matched by the chain of `key(node)` values from the tree root; the default key is `node.key`, otherwise the sibling index. Give nodes a stable key (path, id) when the snapshot must survive a Neovim restart (`:mksession`).
+
+```lua
+vim.api.nvim_create_autocmd("SessionWritePre", { callback = function()
+  vim.g.MyTreeState = vim.json.encode(view:snapshot({ key = function(n) return n.path end }))
+end })
+```
 
 
 PROGRAMMATIC OPEN AND LAZY LOADING

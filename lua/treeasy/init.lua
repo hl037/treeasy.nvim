@@ -108,56 +108,6 @@ function M.set_colors(class, color_map)
   end
 end
 
----Attach a tree to a window. Creates and configures a new buffer.
----@param winid integer  target window (0 = current)
----@param t     table    tree created with tree.new()
----@return table View
-function M.attach_tree(winid, t)
-  if winid == 0 then winid = vim.api.nvim_get_current_win() end
-
-  local bufnr = vim.api.nvim_create_buf(false, true)
-
-  -- Buffer options
-  local bo      = vim.bo[bufnr]
-  bo.buftype    = "nofile"
-  bo.swapfile   = false
-  bo.bufhidden  = "wipe"
-  bo.modifiable = false
-  bo.filetype   = "treeasy"
-
-  -- Window options
-  local wo            = vim.wo[winid]
-  wo.number           = false
-  wo.relativenumber   = false
-  wo.wrap             = false
-  wo.signcolumn       = "no"
-  wo.foldcolumn       = "0"
-  wo.scrolloff        = 0
-  wo.conceallevel     = 0
-  wo.cursorline       = false
-
-  -- Global HL groups (created once; user may override)
-  vim.api.nvim_set_hl(0, "TreeasyCursorLine", { link = "CursorLine", default = true })
-
-  vim.api.nvim_win_set_buf(winid, bufnr)
-
-  local class        = t.class
-  local symbols      = View.resolve_symbols(_symbols[class])
-  local sym_groups   = build_sym_groups(class)
-  local color_groups = build_color_groups(class, _colors[class])
-
-  local view = View.new(bufnr, winid, t, t.root, symbols, sym_groups, color_groups)
-  t.views[#t.views + 1] = view
-
-  if not _views_by_class[class] then _views_by_class[class] = {} end
-  _views_by_class[class][#_views_by_class[class] + 1] = view
-
-  -- Update cursor highlight on every cursor move in this buffer.
-  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
-    buffer   = bufnr,
-    callback = function() view:update_cursor_hl() end,
-  })
-
 ---Dump tree structure to a list of lines for debugging.
 ---If {view} is provided, node entries include view-specific open state and
 ---raw (pre-strip) open/collapsed text resolved the same way as the renderer.
@@ -213,8 +163,80 @@ function M.inspect_tree(t, view)
   return lines
 end
 
+---Detach view from its tree and from the class registry.
+---Called automatically when the view buffer is wiped out.
+---@param view table View
+function M.detach_view(view)
+  if view.detached then return end
+  view.detached = true
+  local function remove(list)
+    if not list then return end
+    for i = #list, 1, -1 do
+      if list[i] == view then table.remove(list, i) end
+    end
+  end
+  if view.tree then remove(view.tree.views) end
+  for _, views in pairs(_views_by_class) do remove(views) end
+end
+
+---Attach a tree to a window. Creates and configures a new buffer.
+---@param winid integer  target window (0 = current)
+---@param t     table    tree created with tree.new()
+---@return table View
+function M.attach_tree(winid, t)
+  if winid == 0 then winid = vim.api.nvim_get_current_win() end
+
+  local bufnr = vim.api.nvim_create_buf(false, true)
+
+  -- Buffer options
+  local bo      = vim.bo[bufnr]
+  bo.buftype    = "nofile"
+  bo.swapfile   = false
+  bo.bufhidden  = "wipe"
+  bo.modifiable = false
+  bo.filetype   = "treeasy"
+
+  -- Window options
+  local wo            = vim.wo[winid]
+  wo.number           = false
+  wo.relativenumber   = false
+  wo.wrap             = false
+  wo.signcolumn       = "no"
+  wo.foldcolumn       = "0"
+  wo.scrolloff        = 0
+  wo.conceallevel     = 0
+  wo.cursorline       = false
+
+  -- Global HL groups (created once; user may override)
+  vim.api.nvim_set_hl(0, "TreeasyCursorLine", { link = "CursorLine", default = true })
+
+  vim.api.nvim_win_set_buf(winid, bufnr)
+
+  local class        = t.class
+  local symbols      = View.resolve_symbols(_symbols[class])
+  local sym_groups   = build_sym_groups(class)
+  local color_groups = build_color_groups(class, _colors[class])
+
+  local view = View.new(bufnr, winid, t, t.root, symbols, sym_groups, color_groups)
+  t.views[#t.views + 1] = view
+
+  if not _views_by_class[class] then _views_by_class[class] = {} end
+  _views_by_class[class][#_views_by_class[class] + 1] = view
+
+  -- Update cursor highlight on every cursor move in this buffer.
+  vim.api.nvim_create_autocmd({ "CursorMoved", "CursorMovedI" }, {
+    buffer   = bufnr,
+    callback = function() view:update_cursor_hl() end,
+  })
+
+  vim.api.nvim_create_autocmd("BufWipeout", {
+    buffer   = bufnr,
+    once     = true,
+    callback = function() M.detach_view(view) end,
+  })
+
   vim.api.nvim_buf_create_user_command(bufnr, "TreeInspect", function()
-    local lines  = M.inspect_tree(t, view)
+    local lines  = M.inspect_tree(view.tree, view)
     local ibufnr = vim.api.nvim_create_buf(false, true)
     vim.bo[ibufnr].buftype    = "nofile"
     vim.bo[ibufnr].bufhidden  = "wipe"

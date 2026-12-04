@@ -57,6 +57,7 @@ function View.new(bufnr, winid, tree, root_node, symbols, sym_groups, color_grou
     _state       = {},   -- node -> { open_parsed, collapsed_parsed }
     _render_cbs  = {},   -- callbacks drained at end of each _render
     dirty        = false,
+    detached     = false,
     symbols      = symbols      or View.DEFAULT_SYMBOLS,
     sym_groups   = sym_groups   or {},
     color_groups = color_groups or {},
@@ -69,6 +70,7 @@ end
 -- Interactive paths (user events) call render() directly.
 -- Tree-operation callbacks call _schedule_render() for debouncing.
 function View:schedule_render(cb)
+  if self.detached then return end
   if cb then
     self._render_cbs[#self._render_cbs + 1] = cb
   end
@@ -103,11 +105,35 @@ local function purge_node(state, open, node)
   end
 end
 
+-- Drop _state and open entries of nodes that are no longer part of the tree:
+-- a node is kept when it is reachable through children lists from the tree
+-- root or from the view root.
+function View:prune_state()
+  local reachable = {}
+  local function mark(node)
+    if reachable[node] then return end
+    reachable[node] = true
+    if node.children then
+      for _, child in ipairs(node.children) do mark(child) end
+    end
+  end
+  if self.tree and self.tree.root then mark(self.tree.root) end
+  if self.root then mark(self.root) end
+  for node in pairs(self._state) do
+    if not reachable[node] then self._state[node] = nil end
+  end
+  for node in pairs(self.open) do
+    if not reachable[node] then self.open[node] = nil end
+  end
+end
+
 -- ─── Cursor highlight ────────────────────────────────────────────────────────
 
 function View:update_cursor_hl()
+  if not vim.api.nvim_buf_is_valid(self.buffer) then return end
   vim.api.nvim_buf_clear_namespace(self.buffer, NS_CURSOR, 0, -1)
   if not vim.api.nvim_win_is_valid(self.window) then return end
+  if vim.api.nvim_win_get_buf(self.window) ~= self.buffer then return end
   local line_0 = vim.api.nvim_win_get_cursor(self.window)[1] - 1
   vim.api.nvim_buf_set_extmark(self.buffer, NS_CURSOR, line_0, 0, {
     end_row  = line_0 + 1,
@@ -205,6 +231,11 @@ function View:resolve_text(node, is_open)
   return { "" }
 end
 
+-- Raw (unparsed) text of node, as returned by its text functions.
+function View:raw_text(node, is_open)
+  return self:resolve_text(node, is_open)
+end
+
 -- Return cached parsed lines for node, parsing and caching if needed.
 function View:_get_parsed(node, is_open)
   local s = self._state[node]
@@ -251,6 +282,10 @@ end
 function View:_render()
   -- Always clear dirty first so any modification during render is re-scheduled.
   self.dirty = false
+  if self.detached or not vim.api.nvim_buf_is_valid(self.buffer) then
+    self._render_cbs = {}
+    return
+  end
 
   local lines    = {}
   local line_map = {}
@@ -322,7 +357,7 @@ function View:_render()
     end
   end
 
-  render_node(self.root, {}, true, 0)
+  if self.root then render_node(self.root, {}, true, 0) end
 
   lines[#lines + 1] = ""
 
@@ -388,7 +423,10 @@ end
 
 ---@param node table
 function View:set_root(node)
-  self.root = node
+  if node ~= self.root then
+    self.root = node
+    self:prune_state()
+  end
   self:schedule_render()
 end
 
@@ -545,9 +583,180 @@ function View:on_update_node(node)
 end
 
 -- Purge removed subtree from state and open map. Schedule re-render.
-function View:on_replace_node(old, _new_node)
+-- When old is the view root, the view follows the replacement.
+function View:on_replace_node(old, new_node)
   purge_node(self._state, self.open, old)
+  if old == self.root then self.root = new_node end
   self:schedule_render()
+end
+
+-- Purge the subtrees of the removed children. Schedule re-render.
+function View:on_set_children(_node, removed)
+  for _, child in ipairs(removed) do
+    purge_node(self._state, self.open, child)
+  end
+  self:schedule_render()
+end
+
+-- ─── Snapshot / restore ──────────────────────────────────────────────────────
+--
+-- A snapshot is a plain table (strings, numbers, booleans and tables only) that
+-- can be serialized, e.g. with vim.json.encode. Nodes are identified by the
+-- chain of keys from the tree root, as returned by opts.key(node). The default
+-- key is node.key when set, otherwise the node index among its siblings.
+-- Nodes whose key is nil are ignored.
+--
+-- Format:
+--   {
+--     version = 1,
+--     open    = entry,                -- entry of the tree root
+--     root    = { key, ... } | nil,   -- view root (nil: tree root)
+--     cursor  = { path = { key, ... }, line = n, col = n, offset = n } | nil,
+--   }
+--   entry = { o = true|nil, c = { [key] = entry, ... } | nil }
+
+local function default_key(node)
+  if node.key ~= nil then return tostring(node.key) end
+  return tostring(node.index)
+end
+
+local function key_path(node, root, key)
+  local path = {}
+  local cur  = node
+  while cur ~= nil and cur ~= root do
+    local k = key(cur)
+    if k == nil then return nil end
+    table.insert(path, 1, k)
+    cur = cur.parent
+  end
+  if cur ~= root then return nil end
+  return path
+end
+
+local function child_by_key(node, k, key)
+  for _, child in ipairs(node.children or {}) do
+    if key(child) == k then return child end
+  end
+  return nil
+end
+
+local function resolve_path(root, path, key)
+  local cur = root
+  for _, k in ipairs(path) do
+    cur = child_by_key(cur, k, key)
+    if not cur then return nil end
+  end
+  return cur
+end
+
+---Capture the open state, view root and cursor position.
+---Only nodes whose content is displayed (open or ghost) are traversed.
+---@param opts { key: fun(node): string|nil }|nil
+---@return table snapshot
+function View:snapshot(opts)
+  local key  = (opts and opts.key) or default_key
+  local root = self.tree and self.tree.root
+  local snap = { version = 1 }
+  if not root then return snap end
+
+  local function capture(node)
+    local entry = {}
+    if not node.ghost and self.open[node] then entry.o = true end
+    if node.children and (node.ghost or entry.o) then
+      for _, child in ipairs(node.children) do
+        local k = key(child)
+        if k ~= nil then
+          local sub = capture(child)
+          if sub then
+            entry.c = entry.c or {}
+            if entry.c[k] == nil then entry.c[k] = sub end
+          end
+        end
+      end
+    end
+    if entry.o or entry.c then return entry end
+    return nil
+  end
+  snap.open = capture(root) or {}
+
+  if self.root and self.root ~= root then
+    snap.root = key_path(self.root, root, key)
+  end
+
+  if vim.api.nvim_win_is_valid(self.window)
+  and vim.api.nvim_win_get_buf(self.window) == self.buffer then
+    local cursor = vim.api.nvim_win_get_cursor(self.window)
+    local e      = self._line_map[cursor[1]]
+    if e then
+      local path = key_path(e.node, root, key)
+      if path then
+        local topline = vim.api.nvim_win_call(self.window, function()
+          return vim.fn.line("w0")
+        end)
+        snap.cursor = {
+          path   = path,
+          line   = e.local_line,
+          col    = cursor[2],
+          offset = cursor[1] - topline,
+        }
+      end
+    end
+  end
+
+  return snap
+end
+
+---Apply a snapshot taken with View:snapshot. Nodes are opened top-down through
+---set_open, so children loaded synchronously by an open handler are restored
+---too; children loaded asynchronously can be restored by calling restore
+---again once they are available. Open nodes absent from the snapshot are
+---collapsed. Nodes missing from the tree, nodes with a nil key and siblings
+---sharing an already used key are left as they are.
+---@param snap table
+---@param opts { key: fun(node): string|nil }|nil
+function View:restore(snap, opts)
+  if type(snap) ~= "table" or snap.version ~= 1 then return end
+  local key  = (opts and opts.key) or default_key
+  local root = self.tree and self.tree.root
+  if not root then return end
+
+  local function apply(node, entry)
+    if not node.ghost then self:set_open(node, entry ~= nil and entry.o == true) end
+    if not (node.ghost or self.open[node]) or not node.children then return end
+    local subs = entry and entry.c or {}
+    local seen = {}
+    for _, child in ipairs(node.children) do
+      local k = key(child)
+      if k ~= nil and not seen[k] then
+        seen[k] = true
+        apply(child, subs[k])
+      end
+    end
+  end
+  apply(root, snap.open or {})
+
+  if snap.root then
+    local node = resolve_path(root, snap.root, key)
+    if node then self:set_root(node) end
+  else
+    self:set_root(root)
+  end
+
+  local cursor = snap.cursor
+  self:schedule_render(function(view)
+    if not cursor or not vim.api.nvim_win_is_valid(view.window) then return end
+    local node = resolve_path(root, cursor.path, key)
+    if not node then return end
+    for i, e in ipairs(view._line_map) do
+      if e.node == node and e.local_line == (cursor.line or 1) then
+        vim.api.nvim_win_set_cursor(view.window, { i, cursor.col or 0 })
+        vim.api.nvim_win_call(view.window, function()
+          vim.fn.winrestview({ topline = math.max(1, i - (cursor.offset or 0)) })
+        end)
+        break
+      end
+    end
+  end)
 end
 
 return View

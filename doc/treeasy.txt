@@ -108,9 +108,16 @@ treeasy.attach_tree({winid}, {tree})                    *treeasy.attach_tree()*
   Also creates a `:TreeInspect` buffer-local command that dumps the tree
   structure into a scratch split for debugging.
 
+  When the view buffer is wiped out (window closed, other buffer loaded in
+  the window), the view is detached with |treeasy.detach_view()|.
+
   Parameters:
     {winid}  Window id. 0 = current window.
     {tree}   Tree table from |treeasy.tree.new()|.
+
+treeasy.detach_view({view})                            *treeasy.detach_view()*
+  Remove {view} from its tree and from the class registry. A detached view
+  no longer receives tree notifications and never renders again.
 
 treeasy.set_keymap({class}, {mappings})                *treeasy.set_keymap()*
   Register key bindings for {class}. Updates all live views of that class
@@ -173,6 +180,13 @@ tree.insert_node({node})                          *treeasy.tree.insert_node()*
   {node}.index must be set before calling. Adjusts sibling indices.
   Notifies all views (debounced re-render).
 
+tree.set_children({node}, {children})            *treeasy.tree.set_children()*
+  Replace the children list of {node} with {children}. Sets parent and index
+  on each new child. Children present in both lists keep their view state
+  (open flag, parse cache); the others are detached (parent set to nil) and
+  their subtree is purged from every view. Notifies all views (debounced
+  re-render).
+
 tree.update_node({node})                          *treeasy.tree.update_node()*
   Notify all views that {node}'s text has changed. Invalidates the parse
   cache for this node and schedules a debounced re-render.
@@ -214,7 +228,49 @@ view:set_open({node}, {is_open})                        *treeasy-view-set_open*
   schedules a re-render. No-op on ghost nodes.
 
 view:set_root({node})                                  *treeasy-view-set_root*
-  Change the view root and schedule a re-render.
+  Change the view root and schedule a re-render, then call
+  |treeasy-view-prune_state|. Nodes still in the tree keep their open state
+  and parse cache, so moving the view root down then up again restores the
+  previous display. When the view root is replaced through
+  |treeasy.tree.replace_node()|, the view follows the replacement
+  automatically.
+
+view:prune_state()                                  *treeasy-view-prune_state*
+  Drop the open state and parse cache of nodes that are no longer part of
+  the tree, i.e. not reachable through `children` lists from the tree root
+  or from the view root. Useful after removing nodes by mutating `children`
+  directly.
+
+view:snapshot([{opts}])                                *treeasy-view-snapshot*
+  Capture the open state, the view root and the cursor position as a plain
+  table that can be serialized (e.g. with `vim.json.encode`). Nodes are
+  identified by the chain of keys from the tree root.
+  {opts} fields:
+    `key`  fn(node) -> string|nil. Default: `node.key` when set, otherwise
+           the node index among its siblings. Nodes with a nil key are
+           ignored. Use a key that is stable across sessions (a path, an id)
+           to restore a snapshot in another Neovim instance.
+  Only nodes whose content is displayed (open or ghost) are traversed.
+
+view:restore({snapshot} [, {opts}])                     *treeasy-view-restore*
+  Apply a snapshot taken with |treeasy-view-snapshot|, with the same `key`
+  option. Nodes are opened top-down with |treeasy-view-set_open|, so
+  children loaded synchronously by an `open` handler are restored too.
+  Children loaded asynchronously can be restored by calling restore again
+  once they are available. Open nodes absent from the snapshot are
+  collapsed; nodes missing from the tree are skipped. The view root and the
+  cursor are restored when their node can be found.
+
+  Example with |:mksession| (requires `globals` in 'sessionoptions'): >lua
+    vim.api.nvim_create_autocmd("SessionWritePre", { callback = function()
+      vim.g.MyTreeState = vim.json.encode(view:snapshot({ key = key_fn }))
+    end })
+    vim.api.nvim_create_autocmd("SessionLoadPost", { callback = function()
+      if vim.g.MyTreeState then
+        view:restore(vim.json.decode(vim.g.MyTreeState), { key = key_fn })
+      end
+    end })
+<
 
 view:goto_node({node})                              *treeasy-view-goto_node*
   Open all ancestors of {node} up to the view root, schedule a render, then
@@ -408,6 +464,9 @@ Parse cache ~
   - tree_m.insert_node(node)  → new node has no state, parsed on first render
   - tree_m.replace_node(old)  → old and its entire subtree purged from
                                  _state and open via purge_node()
+  - tree_m.set_children(node) → removed children and their subtrees purged
+  - view:set_root(node) / view:prune_state()
+                              → nodes no longer in the tree purged
 
   The cache is keyed by open state (is_open = true/false). Rendering calls
   view:_get_parsed(node, is_open) which parses and caches on first access.
