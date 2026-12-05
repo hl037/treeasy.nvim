@@ -99,7 +99,7 @@ view:set_open(root, true)
 ```
 treeasy/
 ├── init.lua    public API: attach_tree, set_keymap, set_colors, set_symbols
-├── tree.lua    tree manipulation: replace_node, insert_node, set_children, update_node
+├── tree.lua    tree manipulation: replace_node, insert_node, set_children, reconcile, update_node
 ├── node.lua    node constructor, default open_rec/collapse_rec handlers
 └── view.lua    rendering engine, tag parser, event dispatch
 ```
@@ -137,6 +137,17 @@ This direct mutation of `node.children` is a narrow exception — outside of thi
 
 To reload the children of an already loaded node, build the new list (reusing the existing child tables that are still present) and call `tree_m.set_children(node, children)`: reused children keep their open state, removed ones are purged from the views.
 
+When the children come from data (LSP symbols, directory entries…), `tree_m.reconcile` does this matching itself: it takes a list of specs, matches them with the existing children by key, reuses the matching nodes, creates the missing ones and releases the removed ones, recursively through `spec.children`.
+
+```lua
+tree_m.reconcile(node, specs, {
+  key    = function(spec) return spec.kind .. ":" .. spec.name end,
+  create = function(spec, parent) return make_node(spec) end,
+  update = function(n, spec) n.range = spec.range; return false end,
+  delete = function(n) release(n) end,
+})
+```
+
 ### Ghost nodes
 
 A node with `ghost = true` is never rendered. Its children appear at the same depth without any connector symbol — useful for multi-root layouts (header + tree root as siblings):
@@ -170,14 +181,25 @@ Tags may be nested. Inner `<c:>` tags get higher extmark priority. All `<a:>` ta
 
 ### Rendering
 
-All renders are debounced — `view:schedule_render()` batches multiple modifications into a single render via `vim.schedule`. `view:_render()` is private and must never be called directly. Parse results are cached per node; `tree_m.update_node` invalidates the cache.
+All renders are deferred — `view:schedule_render()` batches the modifications arriving within max(`View.RENDER_DELAY` = 20 ms, 3 × the duration of the previous render) into a single render. `view:flush()` renders a pending render immediately; `view:dispatch()` calls it, so user actions are not delayed. `view:_render()` is private and must never be called directly. Parse results are cached per node; `tree_m.update_node` invalidates the cache.
+
+Highlights are not stored in the buffer: a decoration provider sets ephemeral extmarks on the lines being drawn, so a render only writes text.
+
+### Filtering
+
+```lua
+view:set_filter(function(node, view) return not node.hidden end)
+```
+
+Rejected nodes are not displayed, nor their subtree; tree symbols follow the displayed siblings. Call `set_filter` again with the same function after a change of the data it reads.
 
 `view:schedule_render(cb)` accepts an optional callback executed after the render, with the view as argument. Used internally by `goto_node`.
 
 ### Navigating to a node
 
 ```lua
-view:goto_node(node)  -- opens all ancestors, then scrolls to the node
+view:goto_node(node)                      -- opens all ancestors, then scrolls to the node
+view:goto_node(node, { center = false })  -- same, without centering the line
 ```
 
 ### Saving and restoring the view state

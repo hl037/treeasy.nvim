@@ -15,12 +15,14 @@ treeasy-quickstart	treeasy.txt	/*treeasy-quickstart*
 treeasy-tags	treeasy.txt	/*treeasy-tags*
 treeasy-tree-fields	treeasy.txt	/*treeasy-tree-fields*
 treeasy-view-dispatch	treeasy.txt	/*treeasy-view-dispatch*
+treeasy-view-flush	treeasy.txt	/*treeasy-view-flush*
 treeasy-view-goto_node	treeasy.txt	/*treeasy-view-goto_node*
 treeasy-view-is_node_visible	treeasy.txt	/*treeasy-view-is_node_visible*
 treeasy-view-prune_state	treeasy.txt	/*treeasy-view-prune_state*
 treeasy-view-restore	treeasy.txt	/*treeasy-view-restore*
 treeasy-view-schedule_render	treeasy.txt	/*treeasy-view-schedule_render*
 treeasy-view-send_event	treeasy.txt	/*treeasy-view-send_event*
+treeasy-view-set_filter	treeasy.txt	/*treeasy-view-set_filter*
 treeasy-view-set_open	treeasy.txt	/*treeasy-view-set_open*
 treeasy-view-set_root	treeasy.txt	/*treeasy-view-set_root*
 treeasy-view-snapshot	treeasy.txt	/*treeasy-view-snapshot*
@@ -37,6 +39,7 @@ treeasy.tree.get_root()	treeasy.txt	/*treeasy.tree.get_root()*
 treeasy.tree.insert_node()	treeasy.txt	/*treeasy.tree.insert_node()*
 treeasy.tree.is_open()	treeasy.txt	/*treeasy.tree.is_open()*
 treeasy.tree.new()	treeasy.txt	/*treeasy.tree.new()*
+treeasy.tree.reconcile()	treeasy.txt	/*treeasy.tree.reconcile()*
 treeasy.tree.replace_node()	treeasy.txt	/*treeasy.tree.replace_node()*
 treeasy.tree.set_children()	treeasy.txt	/*treeasy.tree.set_children()*
 treeasy.tree.update_node()	treeasy.txt	/*treeasy.tree.update_node()*

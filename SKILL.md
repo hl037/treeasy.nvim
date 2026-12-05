@@ -163,6 +163,18 @@ tree_m.replace_node(old_node, new_node)
 -- Replace the whole children list (reused child tables keep their open state,
 -- removed ones are purged from the views)
 tree_m.set_children(parent_node, { child_a, child_b })
+
+-- Make a subtree match data: specs are matched with the existing children by
+-- key (stored in node.key), matching nodes are reused and passed to update,
+-- missing ones are built by create, removed ones are passed to delete
+-- (children first). Recurses into spec.children; nil leaves the children of
+-- the node untouched.
+tree_m.reconcile(parent_node, specs, {
+  key    = function(spec) return spec.name end,
+  create = function(spec, parent) return make_node(spec) end,
+  update = function(n, spec) n.size = spec.size; return true end,  -- true: text changed
+  delete = function(n) release(n) end,
+})
 ```
 
 Never mutate `node.children` directly without going through tree_m — views would not be notified.
@@ -276,6 +288,6 @@ Never call `view:_render()` directly. Use `view:schedule_render()` to force a re
 
 Never touch `node.internal`. It is reserved for the rendering engine.
 
-All renders are debounced — multiple modifications in the same tick produce a single render. This is intentional and costs nothing.
+All renders are deferred — modifications arriving within the render delay (20 ms or more) produce a single render. `view:dispatch()` flushes it, so user actions render immediately; call `view:flush()` to do the same from other code.
 
 To debug the tree structure: run `:TreeInspect` in the view's buffer to open a split with the full tree table (circular references are detected and shown as `<circular ref>`).

@@ -4,6 +4,7 @@ View.__index = View
 
 local NS        = vim.api.nvim_create_namespace("treeasy")
 local NS_CURSOR = vim.api.nvim_create_namespace("treeasy_cursor")
+local uv        = vim.uv or vim.loop
 
 -- ─── Default symbols ─────────────────────────────────────────────────────────
 
@@ -46,7 +47,7 @@ end
 ---@param color_groups table|nil
 ---@return table View
 function View.new(bufnr, winid, tree, root_node, symbols, sym_groups, color_groups)
-  return setmetatable({
+  local view = setmetatable({
     buffer       = bufnr,
     window       = winid,
     tree         = tree,
@@ -61,14 +62,21 @@ function View.new(bufnr, winid, tree, root_node, symbols, sym_groups, color_grou
     symbols      = symbols      or View.DEFAULT_SYMBOLS,
     sym_groups   = sym_groups   or {},
     color_groups = color_groups or {},
+    filter       = nil,  -- fn(node, view) -> boolean, see set_filter
   }, View)
+  View._by_buffer[bufnr] = view
+  return view
 end
 
 -- ─── Dirty / schedule ────────────────────────────────────────────────────────
 
--- Schedule a render if one is not already pending.
--- Interactive paths (user events) call render() directly.
--- Tree-operation callbacks call _schedule_render() for debouncing.
+-- Minimum delay (ms) between a modification and the render it triggers.
+View.RENDER_DELAY = 20
+
+-- Schedule a render if one is not already pending. The render runs after
+-- max(RENDER_DELAY, 3 × duration of the previous render), so modifications
+-- arriving in the meantime share the same render. dispatch() renders
+-- immediately through flush().
 function View:schedule_render(cb)
   if self.detached then return end
   if cb then
@@ -76,9 +84,25 @@ function View:schedule_render(cb)
   end
   if self.dirty then return end
   self.dirty = true
-  vim.schedule(function()
-    self:_render()
-  end)
+  if not self._timer then self._timer = uv.new_timer() end
+  local delay = math.max(View.RENDER_DELAY, math.floor(3 * (self._render_cost or 0)))
+  self._timer:start(delay, 0, vim.schedule_wrap(function()
+    if self.dirty then self:_render() end
+  end))
+end
+
+-- Render now if a render is pending.
+function View:flush()
+  if self.dirty then self:_render() end
+end
+
+-- Release the render timer. Called when the view is detached.
+function View:_close_timer()
+  if self._timer then
+    self._timer:stop()
+    if not self._timer:is_closing() then self._timer:close() end
+    self._timer = nil
+  end
 end
 
 -- ─── Parse cache ─────────────────────────────────────────────────────────────
@@ -266,15 +290,74 @@ local function segs_append(segs, type, str)
   return out
 end
 
-local function emit_sym_extmarks(extmarks, line_0, segs, sym_groups)
+-- ─── Highlighting ────────────────────────────────────────────────────────────
+--
+-- Highlights are not stored in the buffer: a decoration provider sets
+-- ephemeral extmarks on the lines being drawn, from the segments and parsed
+-- colors recorded in _line_map by the last render.
+
+View._by_buffer = {}   -- bufnr -> View
+
+local function hl(bufnr, row, cs, ce, group, priority)
+  vim.api.nvim_buf_set_extmark(bufnr, NS, row, cs, {
+    end_col   = ce,
+    hl_group  = group,
+    hl_mode   = "combine",
+    priority  = priority,
+    ephemeral = true,
+    strict    = false,
+  })
+end
+
+function View:_decorate_line(row)
+  local e = self._line_map[row + 1]
+  if not e then return end
   local col = 0
-  for _, s in ipairs(segs) do
-    local hl = sym_groups[s.type]
-    if hl then
-      extmarks[#extmarks + 1] = { line_0, col, col + #s.str, hl, 0 }
-    end
+  for _, s in ipairs(e.segs) do
+    local group = self.sym_groups[s.type]
+    if group then hl(self.buffer, row, col, col + #s.str, group, 200) end
     col = col + #s.str
   end
+  for _, c in ipairs(e.parsed.colors) do
+    local group = self.color_groups[c[3]]
+    if group then
+      hl(self.buffer, row, e.col_offset + c[1], e.col_offset + c[2], group, 200 + c[4])
+    end
+  end
+end
+
+vim.api.nvim_set_decoration_provider(NS, {
+  on_win = function(_, _, bufnr)
+    local view = View._by_buffer[bufnr]
+    return view ~= nil and not view.detached
+  end,
+  on_line = function(_, _, bufnr, row)
+    local view = View._by_buffer[bufnr]
+    if view then view:_decorate_line(row) end
+  end,
+})
+
+-- ─── Filter ──────────────────────────────────────────────────────────────────
+
+---Set the node filter of the view: nodes for which fn(node, view) returns
+---false are not displayed, nor their subtree. The view root is always
+---displayed. nil removes the filter. Calling it again with the same function
+---re-applies the filter.
+---@param fn fun(node: table, view: table): boolean|nil
+function View:set_filter(fn)
+  self.filter = fn
+  self:schedule_render()
+end
+
+-- Children of node displayed by the view.
+function View:_shown_children(node)
+  local children = node.children
+  if not children or not self.filter then return children end
+  local out = {}
+  for _, child in ipairs(children) do
+    if self.filter(child, self) then out[#out + 1] = child end
+  end
+  return out
 end
 
 -- ─── Rendering ───────────────────────────────────────────────────────────────
@@ -282,23 +365,24 @@ end
 function View:_render()
   -- Always clear dirty first so any modification during render is re-scheduled.
   self.dirty = false
+  if self._timer then self._timer:stop() end
   if self.detached or not vim.api.nvim_buf_is_valid(self.buffer) then
     self._render_cbs = {}
     return
   end
+  local started = uv.hrtime()
 
   local lines    = {}
   local line_map = {}
   local area_map = {}
-  local extmarks = {}
-  local t        = self.tree
   local sym      = self.symbols
 
   local function render_node(node, parent_segs, is_last, depth)
     if node.ghost then
-      if node.children and #node.children > 0 then
-        local n = #node.children
-        for i, child in ipairs(node.children) do
+      local children = self:_shown_children(node)
+      if children and #children > 0 then
+        local n = #children
+        for i, child in ipairs(children) do
           render_node(child, parent_segs, i == n, depth)
         end
       end
@@ -319,40 +403,38 @@ function View:_render()
     local first_segs = conn_seg and segs_append(parent_segs, conn_seg.type, conn_seg.str) or parent_segs
     local cont_segs  = add_seg  and segs_append(parent_segs, add_seg.type,  add_seg.str)  or parent_segs
 
-    local off_first  = #segs_str(first_segs)
-    local off_cont   = #segs_str(cont_segs)
+    local str_first  = segs_str(first_segs)
+    local str_cont   = segs_str(cont_segs)
     local is_open    = self.open[node] == true
 
     -- Use cache: only re-parse when the relevant cache slot is nil.
     local parsed_lines = self:_get_parsed(node, is_open)
 
     for i, parsed in ipairs(parsed_lines) do
-      local segs    = (i == 1) and first_segs or cont_segs
-      local off     = (i == 1) and off_first  or off_cont
-      local line_0  = #lines
-      local line_nr = line_0 + 1
-
-      emit_sym_extmarks(extmarks, line_0, segs, self.sym_groups)
-
-      for _, c in ipairs(parsed.colors) do
-        local hl = self.color_groups[c[3]]
-        if hl then
-          extmarks[#extmarks + 1] = { line_0, off + c[1], off + c[2], hl, c[4] }
-        end
-      end
+      local first   = (i == 1)
+      local line_nr = #lines + 1
 
       if #parsed.areas > 0 then
         area_map[line_nr] = parsed.areas
       end
 
-      lines[#lines + 1]       = segs_str(segs) .. parsed.text .. " "
-      line_map[#line_map + 1] = { node = node, local_line = i, col_offset = off }
+      lines[line_nr]    = (first and str_first or str_cont) .. parsed.text .. " "
+      line_map[line_nr] = {
+        node       = node,
+        local_line = i,
+        col_offset = first and #str_first or #str_cont,
+        segs       = first and first_segs or cont_segs,
+        parsed     = parsed,
+      }
     end
 
-    if is_open and node.children and #node.children > 0 then
-      local n = #node.children
-      for i, child in ipairs(node.children) do
-        render_node(child, cont_segs, i == n, depth + 1)
+    if is_open then
+      local children = self:_shown_children(node)
+      if children and #children > 0 then
+        local n = #children
+        for i, child in ipairs(children) do
+          render_node(child, cont_segs, i == n, depth + 1)
+        end
       end
     end
   end
@@ -367,20 +449,11 @@ function View:_render()
   vim.api.nvim_buf_set_lines(self.buffer, 0, -1, false, lines)
   vim.bo[self.buffer].modifiable = false
 
-  vim.api.nvim_buf_clear_namespace(self.buffer, NS, 0, -1)
-  for _, em in ipairs(extmarks) do
-    vim.api.nvim_buf_set_extmark(self.buffer, NS, em[1], em[2], {
-      end_col  = em[3],
-      hl_group = em[4],
-      hl_mode  = "combine",
-      priority = 200 + em[5],
-    })
-  end
-
   self._line_map = line_map
   self._area_map = area_map
   self:_restore_view(saved)
   self:update_cursor_hl()
+  self._render_cost = (uv.hrtime() - started) / 1e6
 
   -- Drain post-render callbacks.
   local cbs = self._render_cbs
@@ -393,6 +466,7 @@ end
 function View:is_node_visible(node)
   if node == self.root then return true end
   if node.parent == nil then return false end
+  if self.filter and not self.filter(node, self) then return false end
   if not (node.parent.ghost or self.open[node.parent]) then return false end
   return self:is_node_visible(node.parent)
 end
@@ -511,6 +585,7 @@ function View:dispatch(event, win_override)
   end
 
   self:_handle_event(event, entry.node, { label_pos = label_pos, view_pos = view_pos, areas = areas })
+  self:flush()
 end
 
 ---@param event string
@@ -538,10 +613,12 @@ end
 
 -- ─── goto_node ───────────────────────────────────────────────────────────────
 
----Open all ancestors of node, render immediately, then scroll to it.
----Render is forced (not debounced) so _line_map is current before scrolling.
+---Open all ancestors of node, then move the cursor to it once rendered.
+---With opts.center (default true), the line is centered in the window.
 ---@param node table
-function View:goto_node(node)
+---@param opts { center: boolean|nil }|nil
+function View:goto_node(node, opts)
+  local center = not (opts and opts.center == false)
   local ctx = { label_pos = { line_index = 1, col_index = 0 }, view_pos = nil, areas = {} }
 
   local cur = node.parent
@@ -561,7 +638,10 @@ function View:goto_node(node)
       if e.node == node and e.local_line == 1 then
         if vim.api.nvim_win_is_valid(view.window) then
           vim.api.nvim_win_set_cursor(view.window, { i, 0 })
-          vim.api.nvim_win_call(view.window, function() vim.cmd("normal! zz") end)
+          if center then
+            vim.api.nvim_win_call(view.window, function() vim.cmd("normal! zz") end)
+          end
+          view:update_cursor_hl()
         end
         break
       end
@@ -594,6 +674,18 @@ end
 function View:on_set_children(_node, removed)
   for _, child in ipairs(removed) do
     purge_node(self._state, self.open, child)
+  end
+  self:schedule_render()
+end
+
+-- Purge the subtrees of the removed nodes and the parse cache of the changed
+-- ones. Schedule re-render.
+function View:on_reconcile(_node, removed, changed)
+  for _, n in ipairs(removed) do
+    purge_node(self._state, self.open, n)
+  end
+  for _, n in ipairs(changed) do
+    self:_invalidate_node(n)
   end
   self:schedule_render()
 end

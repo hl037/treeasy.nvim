@@ -169,6 +169,8 @@ end
 function M.detach_view(view)
   if view.detached then return end
   view.detached = true
+  view:_close_timer()
+  if View._by_buffer[view.buffer] == view then View._by_buffer[view.buffer] = nil end
   local function remove(list)
     if not list then return end
     for i = #list, 1, -1 do

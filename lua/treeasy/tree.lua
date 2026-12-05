@@ -125,6 +125,79 @@ function M.set_children(node, children)
   notify_views(get_tree(node), "on_set_children", node, removed)
 end
 
+---Make the subtree of node match a list of specs (plain data tables).
+---Each spec is matched against the existing children by key: a match reuses
+---the existing node (view state kept) and passes it to opts.update; specs
+---without match are turned into nodes by opts.create. Children left without
+---spec are detached and opts.delete is called on every node of their subtree,
+---children first.
+---The match recurses into spec.children: a nil spec.children leaves the
+---children of the node untouched, a table (possibly empty) is reconciled.
+---Keys are stored in node.key, the n-th spec sharing a key gets "key#n", so
+---keys are unique among siblings and usable by view:snapshot/restore.
+---Views are notified once for the whole operation.
+---@param node  table
+---@param specs table[]
+---@param opts  { key: fun(spec): string, create: fun(spec, parent): table, update: (fun(node, spec): boolean)|nil, delete: fun(node)|nil }
+function M.reconcile(node, specs, opts)
+  local removed, changed = {}, {}
+
+  local function walk(parent, list)
+    local pool = {}
+    for _, child in ipairs(parent.children or {}) do
+      if child.key ~= nil and pool[child.key] == nil then
+        pool[child.key] = child
+      else
+        child.parent = nil
+        removed[#removed + 1] = child
+      end
+    end
+
+    local seen, out = {}, {}
+    for i, spec in ipairs(list) do
+      local k = opts.key(spec)
+      local n = (seen[k] or 0) + 1
+      seen[k] = n
+      if n > 1 then k = k .. "#" .. n end
+
+      local child = pool[k]
+      if child then
+        pool[k] = nil
+        if opts.update and opts.update(child, spec) then
+          changed[#changed + 1] = child
+        end
+      else
+        child = opts.create(spec, parent)
+        child.key = k
+      end
+      child.parent = parent
+      child.index  = i
+      out[i] = child
+      if spec.children ~= nil then walk(child, spec.children) end
+    end
+
+    for _, child in ipairs(parent.children or {}) do
+      if pool[child.key] == child then
+        child.parent = nil
+        removed[#removed + 1] = child
+      end
+    end
+    parent.children = out
+  end
+
+  walk(node, specs)
+
+  if opts.delete then
+    local function drop(n)
+      for _, child in ipairs(n.children or {}) do drop(child) end
+      opts.delete(n)
+    end
+    for _, child in ipairs(removed) do drop(child) end
+  end
+
+  notify_views(get_tree(node), "on_reconcile", node, removed, changed)
+end
+
 ---Notify views that node.text (or open/collapsed_text) has changed.
 ---@param node table
 function M.update_node(node)

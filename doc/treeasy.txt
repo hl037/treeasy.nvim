@@ -187,6 +187,32 @@ tree.set_children({node}, {children})            *treeasy.tree.set_children()*
   their subtree is purged from every view. Notifies all views (debounced
   re-render).
 
+tree.reconcile({node}, {specs}, {opts})            *treeasy.tree.reconcile()*
+  Make the subtree of {node} match {specs}, a list of plain data tables.
+  Each spec is matched against the existing children of {node} by key:
+  - a match reuses the existing node, which keeps its view state, and is
+    passed to {opts}.update;
+  - a spec without match is turned into a node by {opts}.create;
+  - children left without spec are detached and {opts}.delete is called on
+    every node of their subtree, children first.
+  The match recurses into `spec.children`: when nil, the children of the
+  node are left untouched (lazy loading, children managed elsewhere); when a
+  table, possibly empty, they are reconciled the same way.
+  The key is stored in `node.key`. The n-th spec of a list sharing a key gets
+  "key#n", so keys are unique among siblings and match the default key of
+  |treeasy-view-snapshot|. Views are notified once for the whole operation.
+
+  {opts} fields:
+    `key`    fn(spec) -> string             required
+    `create` fn(spec, parent) -> node       required, builds the node alone:
+                                            its children come from
+                                            `spec.children`
+    `update` fn(node, spec) -> boolean      optional, updates node in place,
+                                            returns true when its displayed
+                                            text changed
+    `delete` fn(node)                       optional, releases the resources
+                                            of a removed node
+
 tree.update_node({node})                          *treeasy.tree.update_node()*
   Notify all views that {node}'s text has changed. Invalidates the parse
   cache for this node and schedules a debounced re-render.
@@ -272,9 +298,17 @@ view:restore({snapshot} [, {opts}])                     *treeasy-view-restore*
     end })
 <
 
-view:goto_node({node})                              *treeasy-view-goto_node*
+view:goto_node({node} [, {opts}])                   *treeasy-view-goto_node*
   Open all ancestors of {node} up to the view root, schedule a render, then
-  scroll the window to {node} in a post-render callback.
+  move the window cursor to {node} in a post-render callback.
+  {opts}.center (default true): center the line in the window with `zz`.
+
+view:set_filter({fn})                                *treeasy-view-set_filter*
+  Display only the nodes for which {fn}(node, view) returns true: a rejected
+  node is hidden with its subtree, and the tree symbols are computed from the
+  displayed siblings. The view root is always displayed. nil removes the
+  filter. Calling it again with the same function re-applies it, e.g. after a
+  change of the data it reads. Schedules a render.
 
 view:dispatch({event} [, {winid}])                    *treeasy-view-dispatch*
   Dispatch {event} at the current cursor position. Reads cursor, winline and
@@ -286,10 +320,16 @@ view:send_event({event}, {opts})                    *treeasy-view-send_event*
   {opts} is either a bare node table or `{ node=, label_pos= }`.
 
 view:schedule_render([{cb}])                    *treeasy-view-schedule_render*
-  Schedule a debounced re-render via vim.schedule. If a render is already
-  pending, the call is a no-op. Optional {cb}(view) is called at the end of
-  the next render, after _line_map is updated. Multiple callbacks queued
-  before a render all fire in order.
+  Schedule a render. It runs after max(`View.RENDER_DELAY`, 3 x duration of
+  the previous render) ms, so modifications arriving in the meantime share
+  it. If a render is already pending, only {cb} is queued. Optional
+  {cb}(view) is called at the end of the next render, after _line_map is
+  updated. Multiple callbacks queued before a render all fire in order.
+  `require("treeasy").View.RENDER_DELAY` defaults to 20.
+
+view:flush()                                              *treeasy-view-flush*
+  Render now if a render is pending. |treeasy-view-dispatch| calls it after
+  the event handler, so user actions are rendered immediately.
 
 view:is_node_visible({node})                    *treeasy-view-is_node_visible*
   Returns true if all ancestors up to the view root are open (or ghost).
@@ -367,7 +407,9 @@ view_pos is nil when the node is not currently visible (send_event).
 8. LABEL TAGS                                                  *treeasy-tags*
 
 Node text lines may contain inline tags. Tags are stripped before display;
-their ranges are tracked for color extmarks and area hit-testing.
+their ranges are tracked for highlighting and area hit-testing.
+Highlights are not stored in the buffer: a decoration provider sets
+ephemeral extmarks, in the "treeasy" namespace, on the lines being drawn.
 
 Color tag: ~
   `<c:name>text</c>`
@@ -465,6 +507,8 @@ Parse cache ~
   - tree_m.replace_node(old)  → old and its entire subtree purged from
                                  _state and open via purge_node()
   - tree_m.set_children(node) → removed children and their subtrees purged
+  - tree_m.reconcile(node)   → removed subtrees purged, both slots set to
+                                 nil for nodes whose update returned true
   - view:set_root(node) / view:prune_state()
                               → nodes no longer in the tree purged
 
