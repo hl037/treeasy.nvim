@@ -175,9 +175,12 @@ For each node, displayed text is resolved in order:
 ```
 <c:colorname>text</c>    apply a named color
 <a:areaname>text</a>     define a clickable area
+<indent>                 place the tree prefix here
 ```
 
 Tags may be nested. Inner `<c:>` tags get higher extmark priority. All `<a:>` tags matching the cursor position are collected in `ctx.areas`.
+
+The tree prefix (indentation and symbols) goes at the first `<indent>` tag of the line, at its start without one: the text before the tag stays in a column at the left of the tree. Text of the same width before the tag keeps the columns aligned.
 
 ### Rendering
 

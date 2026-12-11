@@ -198,9 +198,12 @@ Text returned by `open_text`/`collapsed_text` may contain inline tags:
 ```
 <c:colorname>text</c>    apply a highlight group registered for the class
 <a:areaname>text</a>     define a clickable area
+<indent>                 place the tree prefix here
 ```
 
 Tags may be nested freely. In the `click` handler, `ctx.areas` contains all area names whose range contains the cursor position. This is the mechanism for implementing buttons inside labels.
+
+The tree prefix (indentation and symbols) goes at the first `<indent>` tag of a line, at its start without one. The text before the tag forms a left column (status signs, counters…), aligned when it has the same width on every line.
 
 ```lua
 node.open_text = function(node, view)

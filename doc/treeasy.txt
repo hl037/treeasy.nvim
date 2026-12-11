@@ -388,7 +388,7 @@ All event handlers receive `(node, view, ctx)` where ctx is: >
   {
     label_pos = {
       line_index,  -- 1-based line within node.text
-      col_index,   -- 0-based byte offset within label text
+      col_index,   -- 0-based byte offset within label text (tags removed)
                    -- -1 : cursor is on the tree prefix (├─ etc.)
                    -- -2 : cursor is after the label (trailing space)
     },
@@ -423,8 +423,17 @@ Area tag: ~
   region, {name} appears in ctx.areas. Tags may be nested; all matching
   areas are returned.
 
+Indent tag: ~
+  `<indent>`
+  Position of the tree prefix (indentation and symbols) in the line: the
+  text before the tag is displayed at the left of the prefix, the text after
+  it at its right. Without the tag, the prefix starts the line. Only the
+  first `<indent>` of a line counts; the others are removed. Text of the same
+  width before the tag on every line forms an aligned left column.
+
 Example: >
   "<c:dir>src/</c>  <a:toggle>[-]</a>  <a:expand><c:btn>[+]</c></a>"
+  "<c:status>M</c> <indent><c:file>init.lua</c>"
 <
 ==============================================================================
 9. HIGHLIGHT GROUPS                                       *treeasy-highlights*
@@ -521,9 +530,11 @@ Parse cache ~
 
 Line map ~
   After each render, view._line_map is a 1-based array of entries:
-    { node, local_line, col_offset }
+    { node, local_line, col_offset, segs, parsed }
   local_line is 1-based within node.text. col_offset is the byte width of
-  the tree prefix on that line. dispatch() uses this to compute label_pos.
+  the tree prefix on that line; the prefix starts at byte
+  parsed.indent_col (position of the <indent> tag, 0 without one).
+  dispatch() uses them to compute label_pos.
 
   view._area_map[line_nr] holds the area hit-test data for lines that have
   <a:> tags: a list of { col_start, col_end, name, depth } entries.

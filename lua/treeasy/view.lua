@@ -183,8 +183,9 @@ end
 
 -- ─── Tag parsing ─────────────────────────────────────────────────────────────
 
--- Returns { text, colors={{cs,ce,name,depth},...}, areas={{cs,ce,name,depth},...} }
--- Positions are 0-based byte offsets within the clean string.
+-- Returns { text, colors={{cs,ce,name,depth},...}, areas={{cs,ce,name,depth},...},
+-- indent_col }. Positions are 0-based byte offsets within the clean string.
+-- indent_col is the position of the first <indent> tag (0 without one).
 local function parse_line(txt)
   local parts  = {}
   local colors = {}
@@ -192,14 +193,23 @@ local function parse_line(txt)
   local clen   = 0
   local cursor = 1
   local stack  = {}
+  local indent_col
 
   while cursor <= #txt do
     local open_s, open_e, ok, on = txt:find("<([ca]):([^>]+)>", cursor)
     local clos_s, clos_e, ck     = txt:find("</([ca])>",        cursor)
+    local ind_s, ind_e           = txt:find("<indent>",         cursor, true)
 
-    local do_open = open_s and (not clos_s or open_s < clos_s)
+    local do_indent = ind_s and (not open_s or ind_s < open_s) and (not clos_s or ind_s < clos_s)
+    local do_open = not do_indent and open_s and (not clos_s or open_s < clos_s)
 
-    if do_open then
+    if do_indent then
+      local before = txt:sub(cursor, ind_s - 1)
+      if #before > 0 then parts[#parts + 1] = before; clen = clen + #before end
+      indent_col = indent_col or clen
+      cursor = ind_e + 1
+
+    elseif do_open then
       local before = txt:sub(cursor, open_s - 1)
       if #before > 0 then parts[#parts + 1] = before; clen = clen + #before end
       stack[#stack + 1] = { kind = ok, name = on, start_col = clen, depth = #stack + 1 }
@@ -227,7 +237,7 @@ local function parse_line(txt)
     end
   end
 
-  return { text = table.concat(parts), colors = colors, areas = areas }
+  return { text = table.concat(parts), colors = colors, areas = areas, indent_col = indent_col or 0 }
 end
 
 -- Parse all lines of a raw text list. Returns a list of parse_line results.
@@ -312,7 +322,8 @@ end
 function View:_decorate_line(row)
   local e = self._line_map[row + 1]
   if not e then return end
-  local col = 0
+  local ic, off = e.parsed.indent_col, e.col_offset
+  local col = ic
   for _, s in ipairs(e.segs) do
     local group = self.sym_groups[s.type]
     if group then hl(self.buffer, row, col, col + #s.str, group, 200) end
@@ -321,7 +332,9 @@ function View:_decorate_line(row)
   for _, c in ipairs(e.parsed.colors) do
     local group = self.color_groups[c[3]]
     if group then
-      hl(self.buffer, row, e.col_offset + c[1], e.col_offset + c[2], group, 200 + c[4])
+      local cs = c[1] < ic and c[1] or c[1] + off
+      local ce = c[2] <= ic and c[2] or c[2] + off
+      hl(self.buffer, row, cs, ce, group, 200 + c[4])
     end
   end
 end
@@ -418,7 +431,9 @@ function View:_render()
         area_map[line_nr] = parsed.areas
       end
 
-      lines[line_nr]    = (first and str_first or str_cont) .. parsed.text .. " "
+      local ic = parsed.indent_col
+      lines[line_nr]    = parsed.text:sub(1, ic) .. (first and str_first or str_cont)
+        .. parsed.text:sub(ic + 1) .. " "
       line_map[line_nr] = {
         node       = node,
         local_line = i,
@@ -561,14 +576,16 @@ function View:dispatch(event, win_override)
   if not entry then return end
 
   local text_len = #vim.api.nvim_buf_get_lines(self.buffer, line_nr - 1, line_nr, false)[1] - 1
-  local raw_col  = col - entry.col_offset
+  local ic       = entry.parsed.indent_col
   local col_index
   if col >= text_len then
     col_index = -2
-  elseif raw_col < 0 then
+  elseif col < ic then
+    col_index = col
+  elseif col < ic + entry.col_offset then
     col_index = -1
   else
-    col_index = raw_col
+    col_index = col - entry.col_offset
   end
 
   local label_pos = { line_index = entry.local_line, col_index = col_index }
