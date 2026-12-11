@@ -12,7 +12,7 @@ A minimal tree-view engine for Neovim. Handles rendering, expand/collapse, keybo
 - Per-symbol highlight groups for tree prefix characters
 - Cursor line via extmarks (colors always visible on top)
 - Multiple views on the same tree with independent open state
-- Mouse support via `<LeftRelease>`
+- Mouse support via `<LeftRelease>` (ignored when the mouse is not over a text line of the tree window)
 - Debounced rendering with per-node parse cache
 - `goto_node` for programmatic scroll-to
 - Serializable snapshot / restore of the view state (open nodes, view root, cursor), e.g. for `:mksession`

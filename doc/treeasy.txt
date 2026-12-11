@@ -126,7 +126,11 @@ treeasy.set_keymap({class}, {mappings})                *treeasy.set_keymap()*
 
   {mappings} is a table of `event_name = { "key1", "key2", ... }`.
   For single-click mouse use `<LeftRelease>` — it fires after the cursor has
-  been positioned, unlike `<LeftMouse>`.
+  been positioned, unlike `<LeftMouse>`. A mouse key (`Mouse`, `Release` or
+  `Drag` in its name) dispatches its event only when the mouse is over a
+  text line of the view window (screen row checked against the window
+  position): a button released on the tabline (after a tab switch, for
+  instance), on the winbar or on another window does nothing.
 
 treeasy.get_keymap({class})                            *treeasy.get_keymap()*
   Returns the raw keymap table for {class}, or nil if unset.

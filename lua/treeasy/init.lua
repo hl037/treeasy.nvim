@@ -21,12 +21,37 @@ local function unbind_km(bufnr, mappings)
 end
 
 
+-- True when key is a mouse key (<LeftRelease>, <2-LeftMouse>, <RightDrag>...).
+local function is_mouse_key(key)
+  local k = key:lower()
+  return k:find("mouse") ~= nil or k:find("release") ~= nil or k:find("drag") ~= nil
+end
+
+-- True when the mouse is over a text line of window win. The screen row is
+-- compared with the position of the window: getmousepos().winid alone can
+-- name the current window for a button released on the tabline.
+local function mouse_over(win)
+  local m = vim.fn.getmousepos()
+  if m.winid ~= win or m.line == 0 then return false end
+  local top = vim.fn.win_screenpos(win)[1]
+  if top == 0 then return false end
+  if vim.wo[win].winbar ~= "" then top = top + 1 end
+  return m.screenrow >= top and m.screenrow < top + vim.api.nvim_win_get_height(win)
+end
+
+-- Mouse keys dispatch their event only when the mouse is over a text line of
+-- the current window: a button released on the tabline (after a tab switch,
+-- for instance), a winbar or another window does not act on the tree.
 local function bind_km(view, mappings)
   if not mappings then return end
   local bufnr = view.buffer
   for event, bindings in pairs(mappings) do
     for _, key in ipairs(bindings) do
-      vim.keymap.set({ "n", "i" }, key, function() view:dispatch(event) end, {
+      local mouse = is_mouse_key(key)
+      vim.keymap.set({ "n", "i" }, key, function()
+        if mouse and not mouse_over(vim.api.nvim_get_current_win()) then return end
+        view:dispatch(event)
+      end, {
         buffer  = bufnr,
         noremap = true,
         silent  = true,
